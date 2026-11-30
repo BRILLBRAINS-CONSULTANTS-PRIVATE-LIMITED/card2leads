@@ -8704,7 +8704,7 @@ async function handleApi(req, res, pathname) {
       const query = String(url.searchParams.get("q") || "").toLowerCase();
       let contacts = db.contacts.filter((c) => c.organisationId === user.organisationId && !c.deletedAt);
       if (query) {
-        contacts = contacts.filter((c) => [c.name, c.mobileNumber, c.companyName, c.emailAddress, c.city, c.tags, c.notes, c.assignedToName, c.exhibitionName].some((v) => String(v || "").toLowerCase().includes(query)));
+        contacts = contacts.filter((c) => contactMatchesQuery(c, query));
       }
       contacts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       return send(res, 200, { contacts: contacts.map((contact) => withCardImages(db, contact)) });
@@ -10312,6 +10312,30 @@ function extraPerson(contact) {
   };
 }
 
+// The contacts list and every download have to agree on what a search matches,
+// or a filtered file quietly holds different rows from the screen that asked
+// for it. They used to be two hand-written lists that had drifted: the list did
+// not look at State, and neither looked at a designation, a website or an
+// address, which the app's own "search any card detail" box does.
+const CONTACT_SEARCH_FIELDS = [
+  "name", "nameNative", "mobileNumber", "whatsappNumber", "secondaryMobileNumber",
+  "officeNumber", "companyName", "companyNameNative", "designation", "emailAddress",
+  "secondaryEmail", "website", "address", "addressNative", "city", "state",
+  "postalCode", "country", "cardLanguage", "salutation", "industry",
+  "businessSpecialisation", "customerStatus", "exhibitionName", "eventType",
+  "leadSource", "tags", "notes", "assignedToName", "anp", "zone", "gstNumber",
+  "grade", "authorized", "prospect"
+];
+
+function contactMatchesQuery(contact, query) {
+  if (!query) return true;
+  for (const field of CONTACT_SEARCH_FIELDS) {
+    if (String(contact[field] || "").toLowerCase().includes(query)) return true;
+  }
+  // Held as a list per contact rather than a string.
+  return toChoiceList(contact.businessType).some((value) => String(value || "").toLowerCase().includes(query));
+}
+
 function exportSelection(db, user, url) {
   const params = url.searchParams;
   const collectionId = params.get("collectionId");
@@ -10374,11 +10398,22 @@ function exportSelection(db, user, url) {
 
   // The app has always put the date-added filter in the file name. Without it
   // here the spreadsheet claimed a filter it had not applied.
+  // Both apps send the exact cut-off they applied on screen, because a day
+  // count cannot say what "Today" means: the list counts from midnight, while
+  // a day count counts back 24 hours, so a card scanned yesterday evening was
+  // missing from the screen and present in the file. addedWithinDays is still
+  // honoured for builds that have not been updated yet. The timestamp is the
+  // one the list sorts and filters on, which is the scan date where there is
+  // one, not the row's creation time.
+  const addedSince = Date.parse(String(params.get("addedSince") || ""));
   const addedWithin = Number(params.get("addedWithinDays") || 0);
-  if (addedWithin > 0) {
-    const cutoff = Date.now() - addedWithin * 24 * 60 * 60 * 1000;
-    contacts = contacts.filter((c) => new Date(c.createdAt).getTime() >= cutoff);
-    nameParts.push(addedWithin === 1 ? "Today" : `Last ${addedWithin} days`);
+  const cutoff = Number.isFinite(addedSince) ? addedSince
+    : addedWithin > 0 ? Date.now() - addedWithin * 24 * 60 * 60 * 1000
+    : 0;
+  if (cutoff > 0) {
+    contacts = contacts.filter((c) => new Date(c.scanDate || c.createdAt).getTime() >= cutoff);
+    const label = String(params.get("addedLabel") || "");
+    nameParts.push(label || (addedWithin === 1 ? "Today" : addedWithin > 0 ? `Last ${addedWithin} days` : "Recent"));
   }
 
   // Every per-contact classification the list filters on, old fields and the
@@ -10418,9 +10453,7 @@ function exportSelection(db, user, url) {
   }
 
   if (search) {
-    contacts = contacts.filter((c) =>
-      [c.name, c.mobileNumber, c.companyName, c.emailAddress, c.city, c.state, c.tags, c.notes, c.assignedToName, c.exhibitionName]
-        .some((v) => String(v || "").toLowerCase().includes(search)));
+    contacts = contacts.filter((c) => contactMatchesQuery(c, search));
   }
 
   // Applied last, so it collapses whatever the filters left rather than
@@ -11807,6 +11840,7 @@ function crc32(buffer) {
 
 module.exports = {
   EXPORT_COLUMNS,
+  contactMatchesQuery,
   BULK_UPDATE_FIELDS,
   signHandoff,
   verifyHandoff,

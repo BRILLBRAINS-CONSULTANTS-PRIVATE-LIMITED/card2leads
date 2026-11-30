@@ -204,13 +204,19 @@ function maxCustomerRating() {
 // Scan-date (date-added) presets, matching the app so a filter means the same
 // thing on both. "today" is from local midnight; the others are rolling windows.
 const DATE_ADDED_PRESETS = [{ value: "today", label: "Today" }, { value: "7d", label: "Last 7 days" }, { value: "30d", label: "Last 30 days" }];
+function addedPresetCutoff(preset) {
+  if (!preset) return 0;
+  if (preset === "today") { const start = new Date(); start.setHours(0, 0, 0, 0); return start.getTime(); }
+  const days = preset === "7d" ? 7 : preset === "30d" ? 30 : 0;
+  return days ? Date.now() - days * 24 * 60 * 60 * 1000 : 0;
+}
+
 function withinAddedPreset(createdAt, preset) {
   if (!preset) return true;
   const time = new Date(createdAt).getTime();
   if (Number.isNaN(time)) return false;
-  if (preset === "today") { const start = new Date(); start.setHours(0, 0, 0, 0); return time >= start.getTime(); }
-  const days = preset === "7d" ? 7 : 30;
-  return time >= Date.now() - days * 24 * 60 * 60 * 1000;
+  const cutoff = addedPresetCutoff(preset);
+  return cutoff ? time >= cutoff : true;
 }
 
 const contactFields = Object.keys(fieldLabels);
@@ -2081,7 +2087,13 @@ function applyExportFilterParams(params, f) {
   if (f.messaged) params.set("messaged", f.messaged);
   // The list filters on a preset ("today"/"7d"/"30d"); the server takes a day
   // count, so translate here and keep the two in step.
-  if (f.dateAdded) params.set("addedWithinDays", f.dateAdded === "today" ? "1" : f.dateAdded === "7d" ? "7" : f.dateAdded === "30d" ? "30" : "0");
+  if (f.dateAdded) {
+    const cutoff = addedPresetCutoff(f.dateAdded);
+    if (cutoff) params.set("addedSince", new Date(cutoff).toISOString());
+    params.set("addedLabel", DATE_ADDED_PRESETS.find((p) => p.value === f.dateAdded)?.label || "");
+    // Still sent so a server that has not been updated yet keeps working.
+    params.set("addedWithinDays", f.dateAdded === "today" ? "1" : f.dateAdded === "7d" ? "7" : f.dateAdded === "30d" ? "30" : "0");
+  }
   EXPORT_FILTER_PARAMS.forEach((key) => { if (f[key]) params.set(key, f[key]); });
   if (state.contactSearchQuery) params.set("q", state.contactSearchQuery);
 }

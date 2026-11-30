@@ -1207,3 +1207,74 @@ test("spreadsheet columns the export derives are not read back as edits", () => 
     assert.equal(columns.includes(editable), true, `${editable} should be updatable`);
   }
 });
+
+// A download has to hold exactly the rows the screen that asked for it was
+// showing. The list and the export each had their own hand-written search
+// field list and they had drifted apart.
+test("the contacts list and a filtered download search the same fields", () => {
+  const { contactMatchesQuery } = require("../server.js");
+  const contact = {
+    name: "Kamlesh Patel", companyName: "Dishaa Brand", designation: "Managing Director",
+    emailAddress: "k@dishaa.example", website: "dishaa.example", address: "12 Zaveri Bazaar",
+    city: "Mumbai", state: "Maharashtra", postalCode: "400002", mobileNumber: "+919825011111",
+    businessType: ["Jewellery Retailer"], tags: "vip"
+  };
+  // The fields the export already looked at.
+  for (const q of ["kamlesh", "dishaa", "mumbai", "9825011111", "vip"]) {
+    assert.equal(contactMatchesQuery(contact, q), true, `should match ${q}`);
+  }
+  // State: the list did not search it, so a state search showed fewer rows on
+  // screen than the file it produced.
+  assert.equal(contactMatchesQuery(contact, "maharashtra"), true);
+  // Fields neither searched, though the app's box says "any card detail".
+  for (const q of ["managing director", "dishaa.example", "zaveri", "400002"]) {
+    assert.equal(contactMatchesQuery(contact, q), true, `should match ${q}`);
+  }
+  // A value held as a list per contact.
+  assert.equal(contactMatchesQuery(contact, "jewellery retailer"), true);
+  assert.equal(contactMatchesQuery(contact, "nothing here"), false);
+  // No query matches everything, so an unfiltered download is unaffected.
+  assert.equal(contactMatchesQuery(contact, ""), true);
+});
+
+test("a download counts Today from midnight, the way the list does", () => {
+  const { exportSelection } = require("../server.js");
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  const yesterdayEvening = new Date(midnight.getTime() - 4 * 60 * 60 * 1000).toISOString();
+  const thisMorning = new Date(midnight.getTime() + 60 * 1000).toISOString();
+  const db = {
+    organisations: [{ id: "org", name: "W" }],
+    collections: [],
+    auditLogs: [],
+    contacts: [
+      { id: "c_old", organisationId: "org", deletedAt: null, name: "Yesterday", createdAt: yesterdayEvening },
+      { id: "c_new", organisationId: "org", deletedAt: null, name: "Today", createdAt: thisMorning }
+    ]
+  };
+  const user = { id: "usr", organisationId: "org" };
+  const at = (qs) => exportSelection(db, user, new URL(`http://x/api/export.xlsx?all=true&${qs}`))
+    .contacts.map((c) => c.id).sort();
+
+  // A day count reaches back 24 hours and sweeps in yesterday evening.
+  assert.deepEqual(at("addedWithinDays=1"), ["c_new", "c_old"]);
+  // The cut-off the list actually applied does not.
+  assert.deepEqual(at(`addedSince=${encodeURIComponent(midnight.toISOString())}`), ["c_new"]);
+});
+
+test("a download filters on the scan date where there is one", () => {
+  const { exportSelection } = require("../server.js");
+  const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+  const lastWeek = new Date(midnight.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const thisMorning = new Date(midnight.getTime() + 60 * 1000).toISOString();
+  // Imported long after it was collected: the list sorts and filters on the
+  // scan date, so the file has to as well.
+  const db = {
+    organisations: [{ id: "org", name: "W" }],
+    collections: [],
+    auditLogs: [],
+    contacts: [{ id: "c_scanned", organisationId: "org", deletedAt: null, name: "Scanned today", createdAt: lastWeek, scanDate: thisMorning }]
+  };
+  const user = { id: "usr", organisationId: "org" };
+  const got = exportSelection(db, user, new URL(`http://x/api/export.xlsx?all=true&addedSince=${encodeURIComponent(midnight.toISOString())}`));
+  assert.deepEqual(got.contacts.map((c) => c.id), ["c_scanned"]);
+});
