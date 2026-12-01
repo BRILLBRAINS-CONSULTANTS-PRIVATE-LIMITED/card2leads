@@ -134,8 +134,13 @@ const WHATSAPP_WEBHOOK_VERIFY_TOKEN = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN 
 // rest here (the other product's /api/webhooks/whatsapp). Leave empty if this
 // server is not the shared receiver.
 const WHATSAPP_WEBHOOK_FORWARD_URL = process.env.WHATSAPP_WEBHOOK_FORWARD_URL || "";
-// Only these emails can see/use the feature (defence in depth on top of the flag).
-const WHATSAPP_FEATURE_EMAILS = String(process.env.WHATSAPP_FEATURE_EMAILS || "tech@brillbrainsconsultants.com")
+// A seed list, not a restriction: a workspace containing one of these users has
+// the feature whether or not an admin switched it on. It read as "only these
+// emails" but the check below ORs it with the allowlist, so a built-in default
+// here meant the feature was never actually off for everyone. Empty by default
+// now - the admin toggle is the only way a workspace gets it - and still
+// settable for a staging box that wants one account seeded.
+const WHATSAPP_FEATURE_EMAILS = String(process.env.WHATSAPP_FEATURE_EMAILS || "")
   .split(",").map((entry) => entry.trim().toLowerCase()).filter(Boolean);
 const OTP_TTL_MS = 10 * 60 * 1000; // matches the approved WhatsApp template copy
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
@@ -11852,6 +11857,7 @@ function crc32(buffer) {
 }
 
 module.exports = {
+  whatsappEnabledForOrg,
   // Enough for a one-off maintenance script to open the same database the
   // server uses, change something and write it back, without a second copy of
   // the data layer that could drift from this one.

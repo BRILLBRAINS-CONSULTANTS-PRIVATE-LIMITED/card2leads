@@ -1323,3 +1323,14 @@ test("an unreadable invoice date falls back to the payment date", () => {
     assert.equal(invoiceDateFor(payment, { invoiceDate: bad }), "2026-09-10T06:00:00.000Z");
   }
 });
+
+// The feature ships merged into main but switched off, so a client only has it
+// once an admin turns it on for that client.
+test("WhatsApp is off for a workspace until an admin enables that client", async () => {
+  const { whatsappEnabledForOrg } = require("../server.js");
+  const db = { users: [{ id: "u1", organisationId: "org_a", email: "owner@example.com" }] };
+  // No allowlist entry and no seeded email: off.
+  assert.equal(await whatsappEnabledForOrg(db, "org_a"), false);
+  assert.equal(await whatsappEnabledForOrg(db, ""), false);
+  assert.equal(await whatsappEnabledForOrg(db, "org_never_seen"), false);
+});
