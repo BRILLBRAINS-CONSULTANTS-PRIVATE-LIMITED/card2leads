@@ -2750,16 +2750,28 @@ function invoiceBuyer(organisation) {
 // The invoices before this one were written by hand, so the first number issued
 // here continues that book instead of starting a series of its own. Any year
 // without an entry starts at 1.
-const INVOICE_FIRST_NUMBER = Object.freeze({ "2026-27": Number(process.env.INVOICE_FIRST_NUMBER_2026_27 || 75) });
+// The hand-written book this used to continue (which is why it started at 75)
+// is closed: the series restarts under the BBTech prefix at 0001.
+const INVOICE_FIRST_NUMBER = Object.freeze({ "2026-27": Number(process.env.INVOICE_FIRST_NUMBER_2026_27 || 1) });
 
 function invoiceFirstNumber(fy) {
   const configured = Number(INVOICE_FIRST_NUMBER[fy]);
   return Number.isFinite(configured) && configured > 0 ? configured : 1;
 }
 
-// The number as it is written on the invoice: "65/26-27".
+// The number as it is written on the invoice: "BBTech0001/26-27". Padded to
+// four digits so the series sorts correctly in a folder and in a GST return.
 function invoiceNumberFor(fy, seq) {
-  return `${seq}/${String(fy).slice(2)}`;
+  return `BBTech${String(seq).padStart(4, "0")}/${String(fy).slice(2)}`;
+}
+
+// The date printed on the invoice. Normally the payment's, but an invoice that
+// has been re-dated carries its own, so correcting one never means editing the
+// payment it came from - that record has to keep saying when money moved.
+function invoiceDateFor(payment, invoiceRecord) {
+  const override = invoiceRecord && invoiceRecord.invoiceDate;
+  if (override && !Number.isNaN(Date.parse(override))) return override;
+  return (payment && (payment.completed_at || payment.created_at)) || now();
 }
 
 function invoiceFinancialYear(dateIso) {
@@ -2846,7 +2858,8 @@ function resequenceInvoices(db, rows) {
     const key = invoiceKey(p);
     if (!key) continue;
     paidKeys.add(key);
-    const fy = invoiceFinancialYear(p.completed_at || p.created_at);
+    const existingForDate = (orgById.get(p.client_id)?.invoices || {})[key];
+    const fy = invoiceFinancialYear(invoiceDateFor(p, existingForDate));
     const seq = nextSeqForFy.has(fy) ? nextSeqForFy.get(fy) + 1 : invoiceFirstNumber(fy);
     nextSeqForFy.set(fy, seq);
     org.invoices = org.invoices && typeof org.invoices === "object" && !Array.isArray(org.invoices) ? org.invoices : {};
@@ -3062,7 +3075,7 @@ function buildInvoiceHtml(organisation, payment, invoiceRecord, options = {}) {
   const money = (value) => Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const buyer = invoiceBuyer(organisation);
   const b = gstBreakdown(payment.amount_paise, buyer.stateCode);
-  const issued = new Date(payment.completed_at || payment.created_at || now());
+  const issued = new Date(invoiceDateFor(payment, invoiceRecord));
   // Written out rather than taken from toLocaleDateString, which gives "Sept"
   // for September and would make one invoice's date read differently to the
   // other eleven months.
@@ -11839,6 +11852,15 @@ function crc32(buffer) {
 }
 
 module.exports = {
+  // Enough for a one-off maintenance script to open the same database the
+  // server uses, change something and write it back, without a second copy of
+  // the data layer that could drift from this one.
+  ensureStorage,
+  saveDb,
+  getDb: () => dbCache,
+  paidPaymentsOldestFirst,
+  invoiceDateFor,
+  invoiceFinancialYear,
   EXPORT_COLUMNS,
   contactMatchesQuery,
   BULK_UPDATE_FIELDS,

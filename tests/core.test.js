@@ -850,16 +850,16 @@ test("invoice numbers follow the payment date, oldest first", () => {
     organisations: [{
       id: "org_d",
       invoices: {
-        pay_nov19: { number: "75/26-27", fy: "2026-27", seq: 1, scans: 1000, issuedAt: "2026-11-19T07:00:00.000Z", notifiedAt: "2026-11-19T07:01:00.000Z", paymentKey: "pay_nov19" }
+        pay_nov19: { number: "BBTech0001/26-27", fy: "2026-27", seq: 1, scans: 1000, issuedAt: "2026-11-19T07:00:00.000Z", notifiedAt: "2026-11-19T07:01:00.000Z", paymentKey: "pay_nov19" }
       }
     }]
   };
 
   resequenceInvoices(db, dishaaRows());
   const invoices = db.organisations[0].invoices;
-  assert.equal(invoices.pay_sep.number, "75/26-27");
-  assert.equal(invoices.pay_nov14.number, "76/26-27");
-  assert.equal(invoices.pay_nov19.number, "77/26-27");
+  assert.equal(invoices.pay_sep.number, "BBTech0001/26-27");
+  assert.equal(invoices.pay_nov14.number, "BBTech0002/26-27");
+  assert.equal(invoices.pay_nov19.number, "BBTech0003/26-27");
 
   // Renumbering moves the number and nothing else: when it was issued, what it
   // covered and whether it has been sent are facts about that invoice.
@@ -869,8 +869,8 @@ test("invoice numbers follow the payment date, oldest first", () => {
 
   // Running it again must not shuffle anything.
   resequenceInvoices(db, dishaaRows());
-  assert.equal(db.organisations[0].invoices.pay_sep.number, "75/26-27");
-  assert.equal(db.organisations[0].invoices.pay_nov19.number, "77/26-27");
+  assert.equal(db.organisations[0].invoices.pay_sep.number, "BBTech0001/26-27");
+  assert.equal(db.organisations[0].invoices.pay_nov19.number, "BBTech0003/26-27");
 });
 
 test("the invoice series is global and splits on the financial year", () => {
@@ -882,11 +882,11 @@ test("the invoice series is global and splits on the financial year", () => {
     { id: "2", client_id: "org_b", provider_payment_id: "pay_apr", amount_paise: 89900, plan: "quarterly", status: "paid", completed_at: "2026-04-02T06:00:00.000Z", created_at: "2026-04-02T06:00:00.000Z" },
     { id: "3", client_id: "org_a", provider_payment_id: "pay_may", amount_paise: 89900, plan: "quarterly", status: "paid", completed_at: "2026-05-02T06:00:00.000Z", created_at: "2026-05-02T06:00:00.000Z" }
   ]);
-  assert.equal(db.organisations[0].invoices.pay_mar.number, "1/25-26");
+  assert.equal(db.organisations[0].invoices.pay_mar.number, "BBTech0001/25-26");
   // One series across all customers, so the next April payment is 0001 of the
   // new year and the one after it is 0002 even though it is another company's.
-  assert.equal(db.organisations[1].invoices.pay_apr.number, "75/26-27");
-  assert.equal(db.organisations[0].invoices.pay_may.number, "76/26-27");
+  assert.equal(db.organisations[1].invoices.pay_apr.number, "BBTech0001/26-27");
+  assert.equal(db.organisations[0].invoices.pay_may.number, "BBTech0002/26-27");
 });
 
 test("a payment that is no longer paid loses its invoice number", () => {
@@ -896,14 +896,14 @@ test("a payment that is no longer paid loses its invoice number", () => {
     organisations: [{
       id: "org_d",
       invoices: {
-        pay_refunded: { number: "75/26-27", fy: "2026-27", seq: 1, paymentKey: "pay_refunded" },
-        pay_sep: { number: "76/26-27", fy: "2026-27", seq: 2, paymentKey: "pay_sep" }
+        pay_refunded: { number: "BBTech0001/26-27", fy: "2026-27", seq: 1, paymentKey: "pay_refunded" },
+        pay_sep: { number: "BBTech0002/26-27", fy: "2026-27", seq: 2, paymentKey: "pay_sep" }
       }
     }]
   };
   resequenceInvoices(db, dishaaRows());
   assert.equal(db.organisations[0].invoices.pay_refunded, undefined);
-  assert.equal(db.organisations[0].invoices.pay_sep.number, "75/26-27");
+  assert.equal(db.organisations[0].invoices.pay_sep.number, "BBTech0001/26-27");
   const numbers = Object.values(db.organisations[0].invoices).map((i) => i.number);
   assert.equal(new Set(numbers).size, numbers.length, "no two invoices share a number");
 });
@@ -980,7 +980,7 @@ const { buildInvoiceHtml, pendingAccountsCopies } = require("../server.js");
 test("the invoice carries the particulars the company's format calls for", () => {
   const org = { billingProfile: { legalName: "Dishaa Gold and Platinum", gstin: "27AAMFD5405C1ZQ", address: "Kalbadevi Road, Mumbai - 400002, Maharashtra", city: "Mumbai", stateName: "Maharashtra", stateCode: "27" } };
   const payment = { id: "pay_1", provider_payment_id: "pay_U20XGeFFMg9RH8", amount_paise: 399900, plan: "annual", status: "paid", completed_at: "2026-11-19T06:00:00.000Z", created_at: "2026-11-19T06:00:00.000Z" };
-  const html = buildInvoiceHtml(org, payment, { number: "77/26-27", fy: "2026-27", seq: 67, scans: 1500 });
+  const html = buildInvoiceHtml(org, payment, { number: "BBTech0003/26-27", fy: "2026-27", seq: 67, scans: 1500 });
 
   for (const field of ["INVOICE", "Invoice No.", "Dated", "Delivery Note", "Mode/Terms of Payment", "Reference No. &amp; Date.", "Other References", "Consignee (Ship to)", "Buyer (Bill to)", "Terms of Delivery", "HSN/SAC", "Particulars", "Amount Chargeable (in words)", "E. &amp; O.E", "Company&rsquo;s PAN", "This is a Computer Generated Invoice"]) {
     assert.ok(html.includes(field), `the format is missing "${field}"`);
@@ -1013,13 +1013,13 @@ test("the invoice carries the particulars the company's format calls for", () =>
 test("a buyer in another state is charged IGST", () => {
   const org = { billingProfile: { legalName: "Shah Jewels", gstin: "24AAMFD5405C1ZQ", address: "12 Ratnakar Nine Square, Ahmedabad", stateName: "Gujarat", stateCode: "24" } };
   const payment = { id: "pay_2", provider_payment_id: "pay_y", amount_paise: 89900, plan: "quarterly", status: "paid", completed_at: "2026-09-29T06:00:00.000Z", created_at: "2026-09-29T06:00:00.000Z" };
-  const html = buildInvoiceHtml(org, payment, { number: "75/26-27", fy: "2026-27", seq: 65, scans: 300 });
+  const html = buildInvoiceHtml(org, payment, { number: "BBTech0001/26-27", fy: "2026-27", seq: 65, scans: 300 });
   assert.ok(html.includes("IGST @ 18%"));
   assert.ok(!html.includes("CGST"));
   assert.ok(html.includes("Place of Supply</span>: Gujarat"));
 });
 
-test("the number continues the hand-written book and shows the short year", () => {
+test("the series starts at one under its own prefix and shows the short year", () => {
   const db = { organisations: [{ id: "org_a", invoices: {} }] };
   resequenceInvoices(db, [
     { id: "1", client_id: "org_a", provider_payment_id: "pay_a", amount_paise: 89900, plan: "quarterly", status: "paid", completed_at: "2026-09-29T06:00:00.000Z", created_at: "2026-09-29T06:00:00.000Z" },
@@ -1027,9 +1027,9 @@ test("the number continues the hand-written book and shows the short year", () =
     { id: "3", client_id: "org_a", provider_payment_id: "pay_c", amount_paise: 399900, plan: "annual", status: "paid", completed_at: "2026-11-19T06:00:00.000Z", created_at: "2026-11-19T06:00:00.000Z" }
   ]);
   const invoices = db.organisations[0].invoices;
-  assert.equal(invoices.pay_a.number, "75/26-27");
-  assert.equal(invoices.pay_b.number, "76/26-27");
-  assert.equal(invoices.pay_c.number, "77/26-27");
+  assert.equal(invoices.pay_a.number, "BBTech0001/26-27");
+  assert.equal(invoices.pay_b.number, "BBTech0002/26-27");
+  assert.equal(invoices.pay_c.number, "BBTech0003/26-27");
 });
 
 test("an admin running a client's sheet cannot reach another client's contacts", () => {
@@ -1075,16 +1075,16 @@ test("accounts are owed every issued invoice they have not had", () => {
       name: "Dishaa Gold and Platinum",
       invoices: {
         // Sent to the customer long ago, never to accounts.
-        pay_a: { number: "75/26-27", fy: "2026-27", seq: 75, notifiedAt: "2026-09-29T07:00:00.000Z", paymentKey: "pay_a" },
+        pay_a: { number: "BBTech0001/26-27", fy: "2026-27", seq: 75, notifiedAt: "2026-09-29T07:00:00.000Z", paymentKey: "pay_a" },
         // Already with accounts.
-        pay_b: { number: "76/26-27", fy: "2026-27", seq: 76, notifiedAt: "2026-11-19T07:00:00.000Z", accountsNotifiedAt: "2026-11-19T07:00:05.000Z", paymentKey: "pay_b" }
+        pay_b: { number: "BBTech0002/26-27", fy: "2026-27", seq: 76, notifiedAt: "2026-11-19T07:00:00.000Z", accountsNotifiedAt: "2026-11-19T07:00:05.000Z", paymentKey: "pay_b" }
       }
     }]
   };
 
   const pending = pendingAccountsCopies(db, rows);
   assert.equal(pending.length, 1);
-  assert.equal(pending[0].record.number, "75/26-27");
+  assert.equal(pending[0].record.number, "BBTech0001/26-27");
   // A payment whose workspace has gone is skipped rather than throwing.
   assert.ok(!pending.some((x) => x.payment.provider_payment_id === "pay_c"));
 });
@@ -1277,4 +1277,49 @@ test("a download filters on the scan date where there is one", () => {
   const user = { id: "usr", organisationId: "org" };
   const got = exportSelection(db, user, new URL(`http://x/api/export.xlsx?all=true&addedSince=${encodeURIComponent(midnight.toISOString())}`));
   assert.deepEqual(got.contacts.map((c) => c.id), ["c_scanned"]);
+});
+
+// The series restarted under a prefix of its own when the hand-written book it
+// used to continue was closed.
+test("an invoice number carries the BBTech series prefix, zero padded", () => {
+  const { resequenceInvoices } = require("../server.js");
+  const db = { organisations: [{ id: "org", name: "W", invoices: {} }] };
+  const rows = [
+    { client_id: "org", provider_payment_id: "pay_a", completed_at: "2026-09-10T06:00:00.000Z", status: "paid", scans: 150 },
+    { client_id: "org", provider_payment_id: "pay_b", completed_at: "2026-10-02T06:00:00.000Z", status: "paid", scans: 300 }
+  ];
+  resequenceInvoices(db, rows);
+  assert.equal(db.organisations[0].invoices.pay_a.number, "BBTech0001/26-27");
+  assert.equal(db.organisations[0].invoices.pay_b.number, "BBTech0002/26-27");
+});
+
+// A re-dated invoice must not mean a re-dated payment: the ledger has to keep
+// saying when money actually moved.
+test("an invoice can carry its own date while the payment keeps its real one", () => {
+  const { invoiceDateFor, buildInvoiceHtml } = require("../server.js");
+  const payment = { provider_payment_id: "pay_a", completed_at: "2026-09-10T06:00:00.000Z", amount_paise: 69900, plan: "starter", scans: 150 };
+
+  // No override: the payment's own date, which is what every future invoice
+  // will keep doing.
+  assert.equal(invoiceDateFor(payment, { number: "BBTech0001/26-27" }), "2026-09-10T06:00:00.000Z");
+  // Overridden: the invoice's date, and the payment object is untouched.
+  const record = { number: "BBTech0001/26-27", invoiceDate: "2026-11-12T12:00:00.000Z", scans: 150 };
+  assert.equal(invoiceDateFor(payment, record), "2026-11-12T12:00:00.000Z");
+  assert.equal(payment.completed_at, "2026-09-10T06:00:00.000Z");
+
+  // And the document prints the re-dated one.
+  const org = { id: "org", name: "W", gst: {}, invoices: { pay_a: record } };
+  const html = buildInvoiceHtml(org, payment, record);
+  assert.match(html, /12-Nov-2026/);
+  assert.equal(/10-Sep-2026/.test(html), false);
+  assert.match(html, /BBTech0001\/26-27/);
+});
+
+// A nonsense override must not silently produce an invoice dated today.
+test("an unreadable invoice date falls back to the payment date", () => {
+  const { invoiceDateFor } = require("../server.js");
+  const payment = { completed_at: "2026-09-10T06:00:00.000Z" };
+  for (const bad of ["", null, undefined, "not a date", "2026-13-45"]) {
+    assert.equal(invoiceDateFor(payment, { invoiceDate: bad }), "2026-09-10T06:00:00.000Z");
+  }
 });
