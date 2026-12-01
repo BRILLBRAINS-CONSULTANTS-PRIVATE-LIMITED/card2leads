@@ -453,8 +453,8 @@
       '<div class="empty-mini">No ledger entries yet. Populated once the usage ledger goes live (Phase 2).</div>';
 
     var payments = (c.payments && c.payments.length) ?
-      '<table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Plan</th><th>Status</th><th>Invoice</th></tr></thead><tbody>' +
-      c.payments.map(function (p) { return "<tr><td>" + fmtDate(p.created_at) + "</td><td>" + money(p.amount_paise, p.currency) + "</td><td>" + esc(p.plan || "—") + "</td><td>" + esc(p.status) + "</td><td>" + (p.status === "paid" ? '<a class="invoice-link" href="/api/admin/clients/' + encodeURIComponent(c.clientId) + '/invoice?payment=' + encodeURIComponent(p.id) + '" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>GST invoice</a>' : "—") + "</td></tr>"; }).join("") +
+      '<table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Plan</th><th>Status</th><th>Invoice date</th><th>Invoice</th></tr></thead><tbody>' +
+      c.payments.map(function (p) { return "<tr><td>" + fmtDate(p.created_at) + "</td><td>" + money(p.amount_paise, p.currency) + "</td><td>" + esc(p.plan || "—") + "</td><td>" + esc(p.status) + "</td><td>" + invoiceDateCell(c.clientId, p) + "</td><td>" + (p.status === "paid" ? '<a class="invoice-link" href="/api/admin/clients/' + encodeURIComponent(c.clientId) + '/invoice?payment=' + encodeURIComponent(p.id) + '" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>GST invoice</a>' : "—") + "</td></tr>"; }).join("") +
       "</tbody></table>" :
       '<div class="empty-mini">No payment records yet.</div>';
 
@@ -585,6 +585,17 @@
       '</div>';
   }
 
+  // The date an invoice prints, with the payment date beside it when the two
+  // differ, so it is obvious at a glance which invoices have been moved.
+  function invoiceDateCell(clientId, p) {
+    if (p.status !== "paid") return "—";
+    var printed = fmtDate(p.invoicePrinted || p.created_at);
+    var moved = !!p.invoiceDate;
+    var label = esc(printed) + (moved ? ' <span class="invoice-moved" title="Moved; the payment is still dated ' + esc(fmtDate(p.created_at)) + '">moved</span>' : "");
+    return label + ' <button type="button" class="linkish" data-act="invoice-date" data-payment="' + esc(p.id) +
+      '" data-current="' + esc(p.invoiceDate ? String(p.invoicePrinted).slice(0, 10) : "") + '">Change</button>';
+  }
+
   function wireClientActions(root, c, refresh) {
     var menu = root.querySelector(".overflow-menu");
     Array.prototype.forEach.call(root.querySelectorAll("[data-act]"), function (btn) {
@@ -594,14 +605,14 @@
         if (act === "more") { if (menu) menu.hidden = !menu.hidden; return; }
         if (menu) menu.hidden = true;
         if (act === "bulk-update") return openBulkUpdateModal(c, refresh);
-        openClientActionModal(c, act, refresh);
+        openClientActionModal(c, act, refresh, btn);
       });
     });
     root.addEventListener("click", function () { if (menu) menu.hidden = true; });
   }
 
   // Per-action modal config. `endpoint` is the URL segment on the backend.
-  function actionSpec(c, act) {
+  function actionSpec(c, act, btn) {
     var plan = (c.plan || "").toUpperCase();
     switch (act) {
       case "credits": return {
@@ -706,6 +717,19 @@
             : "ON — in Excel and CSV, everyone met at the same company shares one row. The most complete contact fills the usual columns and the others follow in Additional Contact Name and Mobile columns, with the number alone where a contact has no name. Nobody is left out, and their Contacts list is unchanged." },
           payload: { onePerBusiness: !sharing },
           fields: [{ key: "reason", type: "text", label: "Reason", required: true, placeholder: sharing ? "Why go back to a row each?" : "Why does this client want one row per business?" }]
+        };
+      }
+      case "invoice-date": {
+        var paymentId = btn ? btn.getAttribute("data-payment") : "";
+        var current = btn ? btn.getAttribute("data-current") : "";
+        return {
+          endpoint: "invoice-date",
+          title: "Invoice date",
+          submitLabel: "Save date",
+          sub: "This invoice only.",
+          note: { kind: "info", text: "The date printed on this GST invoice. The payment keeps its own date, so the ledger still says when the money actually moved. Leave the field empty to go back to the payment's date. Invoice numbers run in printed-date order, so moving an invoice can renumber the series." },
+          payload: { payment: paymentId },
+          fields: [{ key: "date", type: "text", label: "Invoice date (YYYY-MM-DD)", value: current, placeholder: "2026-11-01" }]
         };
       }
       case "whatsapp-feature": {
@@ -874,8 +898,8 @@
       }
     });
   }
-  function openClientActionModal(c, act, refresh) {
-    var spec = actionSpec(c, act);
+  function openClientActionModal(c, act, refresh, btn) {
+    var spec = actionSpec(c, act, btn);
     if (!spec) return;
     var values = {};
     spec.fields.forEach(function (f) { values[f.key] = f.value || ""; });

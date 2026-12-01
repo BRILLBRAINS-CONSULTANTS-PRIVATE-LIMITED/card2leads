@@ -257,3 +257,27 @@ tbody tr:hover { background: var(--surface-2); }
 .accounts-result:empty { display: none; }
 .accounts-list { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; }
 .accounts-list li { margin-bottom: 2px; }
+
+/* Invoice date, in the payments table. "moved" marks an invoice whose printed
+   date differs from the payment it came from. */
+.linkish {
+  background: none;
+  border: 0;
+  padding: 0 0 0 6px;
+  font: inherit;
+  color: #5B37D8;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.linkish:hover { color: #452BA8; }
+.invoice-moved {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #EEEAFE;
+  color: #5B37D8;
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: middle;
+}

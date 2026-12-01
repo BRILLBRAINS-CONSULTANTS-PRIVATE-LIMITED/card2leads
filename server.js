@@ -5486,7 +5486,18 @@ async function handleAdminApi(req, res, pathname) {
         : { status: "not_connected" },
       usageLedger: ledger.rows,
       notes: notes.rows,
-      payments: payments.rows,
+      // Each paid row carries the number and the date its invoice prints, so
+      // the panel can show and change them without a call per payment.
+      payments: payments.rows.map((p) => {
+        if (p.status !== "paid") return p;
+        const record = (org.invoices || {})[String(p.provider_payment_id || p.id || "")] || null;
+        return {
+          ...p,
+          invoiceNumber: record ? record.number : "",
+          invoiceDate: (record && record.invoiceDate) || "",
+          invoicePrinted: invoiceDateFor(p, record)
+        };
+      }),
       subscriptions: subscriptions.rows,
       timeline: events.rows
     });
@@ -5702,6 +5713,33 @@ async function handleAdminApi(req, res, pathname) {
       await saveDb(db);
       await adminAudit(admin, { clientId, action: onePerBusiness ? "EXPORT_RULE_ENABLED" : "EXPORT_RULE_DISABLED", previousValue: prev, newValue: { exportOnePerBusiness: onePerBusiness }, reason });
       return send(res, 200, { ok: true, exportOnePerBusiness: onePerBusiness });
+    }
+
+    // The date printed on one invoice. The payment keeps its own date - that
+    // record has to go on saying when money actually moved - so this is held
+    // beside the invoice number and only where it has been set. An empty date
+    // clears it and the invoice goes back to reading its payment.
+    if (action === "invoice-date") {
+      const paymentId = String(body.payment || "").trim();
+      if (!paymentId) return error(res, 400, "Which payment's invoice?");
+      const payment = await fetchClientPayment(clientId, paymentId);
+      if (!payment || payment.status !== "paid") return error(res, 404, "Paid invoice not found for this payment.");
+      const wanted = String(body.date || "").trim();
+      if (wanted && !/^\d{4}-\d{2}-\d{2}$/.test(wanted)) return error(res, 400, "Use a date in YYYY-MM-DD form.");
+      // Midday UTC, so the printed day cannot slip either side of midnight
+      // whichever timezone this is read in.
+      const iso = wanted ? new Date(`${wanted}T12:00:00.000Z`).toISOString() : "";
+      if (wanted && Number.isNaN(Date.parse(iso))) return error(res, 400, "That is not a real date.");
+      await syncInvoiceNumbers(db);
+      const record = assignInvoiceNumber(db, org, payment);
+      const prev = { invoiceDate: record.invoiceDate || "", printed: invoiceDateFor(payment, record) };
+      if (iso) record.invoiceDate = iso; else delete record.invoiceDate;
+      // The series runs in printed-date order, so moving one re-places it.
+      await syncInvoiceNumbers(db);
+      const after = assignInvoiceNumber(db, org, payment);
+      await saveDb(db);
+      await adminAudit(admin, { clientId, action: iso ? "INVOICE_DATE_SET" : "INVOICE_DATE_CLEARED", previousValue: prev, newValue: { invoiceDate: after.invoiceDate || "", printed: invoiceDateFor(payment, after), number: after.number }, reason });
+      return send(res, 200, { ok: true, invoiceDate: after.invoiceDate || "", printed: invoiceDateFor(payment, after), number: after.number });
     }
 
     // Per-client WhatsApp Campaigns enablement. Off for every account unless
