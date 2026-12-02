@@ -91,7 +91,11 @@ const QUEUE_BATCH_SIZE = Math.min(24, Math.max(1, Number(process.env.QUEUE_BATCH
 const DELETION_RETENTION_MS = Math.max(1, Number(process.env.DELETION_RETENTION_DAYS || 30)) * 24 * 60 * 60 * 1000;
 const DELETION_WORKER_INTERVAL_MS = Math.max(60 * 1000, Number(process.env.DELETION_WORKER_INTERVAL_MS || 6 * 60 * 60 * 1000));
 const PLAN_LIMITS = Object.freeze({
-  trial: 20,
+  // Nothing is free: an account that has not paid scans nothing. This key is
+  // the sentinel every unpaid organisation already carries in the database, so
+  // it stays - at zero, which is also the right fallback for the few places
+  // that reach for it when a plan name is unknown.
+  trial: 0,
   monthly: 150,
   quarterly: 300,
   annual: 1500,
@@ -11895,6 +11899,7 @@ function crc32(buffer) {
 }
 
 module.exports = {
+  planUsageFor: planUsage,
   whatsappEnabledForOrg,
   // Enough for a one-off maintenance script to open the same database the
   // server uses, change something and write it back, without a second copy of

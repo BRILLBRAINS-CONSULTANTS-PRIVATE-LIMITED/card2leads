@@ -1334,3 +1334,14 @@ test("WhatsApp is off for a workspace until an admin enables that client", async
   assert.equal(await whatsappEnabledForOrg(db, ""), false);
   assert.equal(await whatsappEnabledForOrg(db, "org_never_seen"), false);
 });
+
+// Nothing is free. "trial" is only the database's word for an account that has
+// not paid; it must never carry an allowance of its own.
+test("an account that has not paid gets no scans", () => {
+  const { planUsageFor } = require("../server.js");
+  const unpaid = { id: "org_u", plan: "trial", scansUsed: 0 };
+  const usage = planUsageFor(unpaid);
+  assert.equal(usage.limit, 0);
+  assert.equal(usage.remaining, 0);
+  assert.equal(usage.requiresPayment, true);
+});

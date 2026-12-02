@@ -7210,7 +7210,10 @@ function accountBillingView() {
 }
 
 function statusLabel(status) {
-  const planNames = { monthly: "Starter Pack", quarterly: "Exhibition Pass", annual: "Pro Annual" };
+  // "trial" is what the database calls an account that has not paid. There is
+  // no trial to offer, so showing the word promised something that does not
+  // exist - a badge reading "Trial plan" above nought of nought scans.
+  const planNames = { monthly: "Starter Pack", quarterly: "Exhibition Pass", annual: "Pro Annual", trial: "No plan" };
   const key = String(status || "").toLowerCase();
   if (planNames[key]) return planNames[key];
   return String(status || "").replace(/_/g, " ");
