@@ -6309,7 +6309,13 @@ async function whatsappConnect(user, { code = "", wabaId = "", phoneNumberId = "
       break;
     } catch (err) { lastErr = err.message; }
   }
-  if (!resolvedWaba) throw new Error(`Could not read your WhatsApp Business Account from Meta. Please disconnect and connect again.${lastErr ? ` (${lastErr})` : ""}`);
+  if (!resolvedWaba) {
+    // Every candidate WABA refused its /phone_numbers edge. The usual cause is
+    // that this number's WhatsApp Business Account is already owned by another
+    // Meta app or business portfolio, so this app was never granted management
+    // access to it. Say so plainly rather than asking them to just retry.
+    throw new Error(`We could not access this WhatsApp Business Account. It is usually already connected to another app or business in Meta — remove it there (or in Meta Business Settings › WhatsApp Accounts) and connect again, or use a different number.${lastErr ? ` (Meta: ${lastErr})` : ""}`);
+  }
   wabaId = resolvedWaba;
   phoneNumberId = resolvedPhone;
   if (!phoneNumberId) throw new Error("No phone number was found on the connected WhatsApp Business Account.");
@@ -6352,7 +6358,7 @@ async function whatsappConnect(user, { code = "", wabaId = "", phoneNumberId = "
 }
 
 // Pull templates from the WABA into our table and return the merged list.
-async function whatsappSyncTemplates(account) {
+async function whatsappSyncTemplatesCore(account) {
   const token = whatsappAccountToken(account);
   const json = await graphApi(`${account.waba_id}/message_templates?fields=id,name,language,category,status,components,rejected_reason&limit=200`, { token });
   for (const tpl of (json?.data || [])) {
@@ -6368,6 +6374,57 @@ async function whatsappSyncTemplates(account) {
   }
   const rows = await pgPool.query("select * from whatsapp_templates where account_id = $1 order by name, language", [account.id]);
   return rows.rows;
+}
+
+// A number connected before WABA verification landed (commit a9adc54) can have a
+// wrong waba_id stored, so every template call returns Graph error 100 ("Object
+// with ID … does not exist / missing permissions / does not support this
+// operation"). Re-resolve from the token's granular scopes: the real WABA is the
+// candidate whose message_templates edge actually answers. Persist it and hand
+// back a patched account so the caller can retry — no manual reconnect needed.
+async function whatsappRepairWaba(account) {
+  if (!pgPool || !account) return null;
+  const token = whatsappAccountToken(account);
+  if (!token || !META_APP_ID || !META_APP_SECRET) return null;
+  const debug = await graphApi(`debug_token?input_token=${encodeURIComponent(token)}`, { token: `${META_APP_ID}|${META_APP_SECRET}` }).catch(() => null);
+  const scopes = debug?.data?.granular_scopes || [];
+  const candidates = [];
+  const collect = (predicate) => {
+    for (const scope of scopes) {
+      if (!predicate(scope) || !Array.isArray(scope.target_ids)) continue;
+      for (const target of scope.target_ids) { const value = String(target); if (!candidates.includes(value)) candidates.push(value); }
+    }
+  };
+  collect((scope) => scope.scope === "whatsapp_business_management");
+  collect(() => true);
+  for (const candidate of candidates) {
+    try {
+      await graphApi(`${candidate}/message_templates?limit=1`, { token });
+      let phoneId = account.phone_number_id;
+      try { const nums = await graphApi(`${candidate}/phone_numbers?fields=id&limit=1`, { token }); if (nums?.data?.[0]?.id) phoneId = nums.data[0].id; } catch { /* keep the stored phone id */ }
+      await pgPool.query("update whatsapp_accounts set waba_id=$2, phone_number_id=$3, updated_at=$4 where id=$1", [account.id, candidate, phoneId, now()]);
+      console.info(`[whatsapp] repaired waba_id ${account.waba_id} -> ${candidate} for org ${account.organisation_id}`);
+      return { ...account, waba_id: candidate, phone_number_id: phoneId };
+    } catch { /* not the WABA — try the next candidate */ }
+  }
+  return null;
+}
+
+// Run a WABA-scoped Graph call and, if it fails because the stored WABA id is
+// wrong, re-resolve it once and retry. Any other error passes straight through.
+async function withWabaRepair(account, fn) {
+  try { return await fn(account); }
+  catch (err) {
+    if (err && err.graph && Number(err.graph.code) === 100) {
+      const repaired = await whatsappRepairWaba(account).catch(() => null);
+      if (repaired && repaired.waba_id !== account.waba_id) return await fn(repaired);
+    }
+    throw err;
+  }
+}
+
+async function whatsappSyncTemplates(account) {
+  return withWabaRepair(account, (resolved) => whatsappSyncTemplatesCore(resolved));
 }
 
 // Per-ORGANISATION enablement, controlled from the admin panel. An org whose
@@ -6421,6 +6478,9 @@ async function whatsappUploadSample(sampleUrl, mediaFormat) {
 // image/video/document), body with example variables, footer, and buttons
 // (quick reply, URL, phone number, copy code).
 async function whatsappCreateTemplate(account, spec) {
+  return withWabaRepair(account, (resolved) => whatsappCreateTemplateCore(resolved, spec));
+}
+async function whatsappCreateTemplateCore(account, spec) {
   const token = whatsappAccountToken(account);
   const { name, language = "en_US", category = "MARKETING", header = null, bodyText, bodyExample, footerText, buttons } = spec;
   const components = [];
@@ -7432,7 +7492,17 @@ async function handleApi(req, res, pathname) {
       }
 
       if (pathname === "/api/whatsapp/disconnect" && req.method === "POST") {
-        await pgPool.query("update whatsapp_accounts set status='disconnected', updated_at=$2 where organisation_id=$1", [user.organisationId, now()]);
+        // Release the number from our app in Meta so it can be reconnected here
+        // or connected to another app (e.g. TalkTrack). This only drops our Cloud
+        // API webhook subscription; coexistence with the WhatsApp Business app on
+        // the phone is unaffected. Best-effort — a stale token should not block
+        // the local disconnect.
+        const existing = await whatsappAccountForOrg(user.organisationId);
+        if (existing && existing.waba_id) {
+          const token = whatsappAccountToken(existing);
+          if (token) { try { await graphApi(`${existing.waba_id}/subscribed_apps`, { method: "DELETE", token }); } catch (err) { console.warn("[whatsapp] unsubscribe on disconnect:", err.message); } }
+        }
+        await pgPool.query("update whatsapp_accounts set status='disconnected', webhook_subscribed=false, updated_at=$2 where organisation_id=$1", [user.organisationId, now()]);
         return send(res, 200, { ok: true });
       }
 
