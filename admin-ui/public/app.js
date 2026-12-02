@@ -568,6 +568,7 @@
       '<button class="btn-sm" data-act="change-plan">Change Plan</button>' +
       '<button class="btn-sm" data-act="custom-allowance">Custom Allowance</button>' +
       '<button class="btn-sm" data-act="custom-quote">Custom Plan Quote</button>' +
+      (c.customQuote ? '<button class="btn-sm btn-warn" data-act="withdraw-quote">Withdraw Quote</button>' : "") +
       '<button class="btn-sm" data-act="billing-profile">GST / Billing</button>' +
       (locked
         ? '<button class="btn-sm" data-act="reactivate">Reactivate</button>'
@@ -636,6 +637,19 @@
           { key: "reason", type: "text", label: "Reason", required: true, placeholder: "Why is the plan changing?" }
         ]
       };
+      case "withdraw-quote": {
+        var wq = c.customQuote;
+        return {
+          endpoint: "custom-quote",
+          title: "Withdraw Custom Plan Quote",
+          submitLabel: "Withdraw quote",
+          warn: true,
+          sub: wq ? wq.scans + " scans for Rs " + wq.amount + " · " + wq.validityDays + " days" : "",
+          note: { kind: "warn", text: "The quote disappears from the client's Account screen and they can no longer pay it. Nothing they have already paid for is touched, and no scans are taken away. You can send a fresh quote afterwards." },
+          payload: { clear: true },
+          fields: [{ key: "reason", type: "text", label: "Reason", required: true, placeholder: "Why is the quote being withdrawn?" }]
+        };
+      }
       case "custom-quote": {
         var q = c.customQuote;
         var qCur = q
