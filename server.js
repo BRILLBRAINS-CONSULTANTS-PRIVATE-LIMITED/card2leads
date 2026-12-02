@@ -6723,6 +6723,11 @@ async function handleApi(req, res, pathname) {
       return send(res, 200, {
         status: "ok",
         database: pgPool ? "postgres" : "local",
+        // Bump BUILD on each deploy. If /api/health shows this value the new
+        // server.js is live; a small uptimeSeconds confirms the pm2 restart
+        // actually happened (a git pull alone does not restart the process).
+        build: "wa-selfheal-2026-12-03",
+        uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
     } catch {
