@@ -9590,6 +9590,15 @@ async function handleApi(req, res, pathname) {
           contact.googleContactsSyncedAt = now();
           contact.updatedAt = now();
           synced += 1;
+          // Write the resource names down as we go. They used to be held in
+          // memory until the whole run finished, so anything that cut the run
+          // short - a gateway timeout on a long sync, a restart, a dropped
+          // connection - lost every one of them while the contacts themselves
+          // had already been created at the other end. The next attempt saw no
+          // resource name, created them again, and the person ended up with
+          // two of everything. Saving in batches bounds that to the last few
+          // rather than the whole run.
+          if (synced % 10 === 0) await saveDb(db);
         } catch (syncError) {
           contact.googleContactsSyncStatus = "failed";
           contact.googleContactsSyncError = syncError.message;
