@@ -6210,6 +6210,25 @@ function auditView() {
   return node;
 }
 
+// Checkout opens on whatever device the person happens to be holding, and that
+// device may have no UPI app on it at all - a laptop, or a phone where UPI
+// lives on the other handset. Asking Razorpay for the QR flow alongside the
+// app flow means a code is always on offer, to scan from a second phone.
+// Typing a UPI ID (Razorpay's "collect" flow) is deliberately not requested:
+// NPCI deprecated it from 28 February 2026 and Card2Leads is not in any of the
+// exempt categories, so building the payment path on it would be building on
+// something already being switched off.
+const UPI_CHECKOUT_CONFIG = {
+  display: {
+    blocks: {
+      upi: { name: "Pay by UPI", instruments: [{ method: "upi", flows: ["qr", "intent"] }] }
+    },
+    sequence: ["block.upi"],
+    // Cards, netbanking and wallets still follow underneath.
+    preferences: { show_default_blocks: true }
+  }
+};
+
 function loadRazorpay() {
   return new Promise((resolve, reject) => {
     if (window.Razorpay) return resolve(window.Razorpay);
@@ -6280,6 +6299,7 @@ async function startOneTimePlan(plan) {
       description: `${order.months === 12 ? "1 year" : `${order.months} month${order.months > 1 ? "s" : ""}`} · ${order.scans} scans`,
       prefill: { name: state.user?.name || "", email: state.user?.email || "" },
       theme: { color: "#223558" },
+      config: UPI_CHECKOUT_CONFIG,
       handler: async (response) => {
         try {
           await api("/api/billing/one-time/verify", { method: "POST", body: response });
@@ -6319,6 +6339,7 @@ async function startCustomPlan() {
       description: `${Number(order.scans).toLocaleString("en-IN")} scans · valid ${order.validityDays} days`,
       prefill: { name: state.user?.name || "", email: state.user?.email || "" },
       theme: { color: "#223558" },
+      config: UPI_CHECKOUT_CONFIG,
       handler: async (response) => {
         try {
           await api("/api/billing/custom/verify", { method: "POST", body: response });
@@ -6407,6 +6428,7 @@ async function startTopup() {
       description: `${order.scans} extra scans`,
       prefill: { name: state.user?.name || "", email: state.user?.email || "" },
       theme: { color: "#223558" },
+      config: UPI_CHECKOUT_CONFIG,
       handler: async (response) => {
         try {
           await api("/api/billing/topup/verify", { method: "POST", body: response });
