@@ -1240,7 +1240,11 @@ test("the contacts list and a filtered download search the same fields", () => {
 test("a download counts Today from midnight, the way the list does", () => {
   const { exportSelection } = require("../server.js");
   const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
-  const yesterdayEvening = new Date(midnight.getTime() - 4 * 60 * 60 * 1000).toISOString();
+  // Just before midnight, so it is inside a twenty-four hour window whatever
+  // the clock says when this runs. Four hours earlier only sat inside that
+  // window before eight in the evening, which made this pass by day and fail
+  // by night.
+  const yesterdayEvening = new Date(midnight.getTime() - 60 * 1000).toISOString();
   const thisMorning = new Date(midnight.getTime() + 60 * 1000).toISOString();
   const db = {
     organisations: [{ id: "org", name: "W" }],
