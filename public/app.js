@@ -6645,6 +6645,89 @@ function waLoadIntoBuilder(template) {
   state.waScrollToBuilder = true;
 }
 
+// ---- Campaigns: account health (live from Meta) --------------------------
+const WA_LIMIT_LABELS = { TIER_50: "50", TIER_250: "250", TIER_1K: "1,000", TIER_2K: "2,000", TIER_10K: "10,000", TIER_100K: "100,000", TIER_UNLIMITED: "Unlimited" };
+const waTitleish = (value) => { const s = String(value || "").toLowerCase().replace(/_/g, " "); return s.charAt(0).toUpperCase() + s.slice(1); };
+
+async function loadWhatsAppHealth() {
+  state.waHealth = { loading: true };
+  try { state.waHealth = await api("/api/whatsapp/health"); }
+  catch (err) { state.waHealth = { error: err.message }; }
+  render();
+}
+
+function waHealthRows(health) {
+  const up = (value) => String(value || "").toUpperCase();
+  const send = up(health.canSend);
+  const review = up(health.accountReview);
+  const name = up(health.nameStatus);
+  const verification = up(health.businessVerification);
+  const quality = up(health.qualityRating);
+  const limit = up(health.messagingLimit);
+  const nameOk = ["APPROVED", "AVAILABLE_WITHOUT_REVIEW"].includes(name);
+  const nameBad = ["DECLINED", "EXPIRED", "NON_EXISTS", "NONE"].includes(name);
+  return [
+    { label: "Can send messages", tone: send === "AVAILABLE" ? "ok" : send === "BLOCKED" ? "warn" : send === "LIMITED" ? "pending" : "",
+      text: send === "AVAILABLE" ? "Yes" : send === "LIMITED" ? "Limited" : send === "BLOCKED" ? "Blocked" : "Unknown" },
+    { label: "Business account review", tone: review === "APPROVED" ? "ok" : review === "REJECTED" ? "warn" : review ? "pending" : "",
+      text: review === "APPROVED" ? "Approved" : review === "PENDING" ? "Under review" : review === "REJECTED" ? "Rejected" : review ? waTitleish(review) : "Unknown" },
+    { label: "Display name", tone: nameOk ? "ok" : nameBad ? "warn" : name ? "pending" : "",
+      text: `${health.displayName || "—"}${name ? ` · ${nameOk ? "approved" : name === "PENDING_REVIEW" ? "under review" : waTitleish(name).toLowerCase()}` : ""}` },
+    { label: "Business verification", tone: verification === "VERIFIED" ? "ok" : verification ? "pending" : "",
+      text: verification === "VERIFIED" ? "Verified" : verification ? waTitleish(verification) : "Unknown" },
+    { label: "Quality rating", tone: quality === "GREEN" ? "ok" : quality === "RED" ? "warn" : quality === "YELLOW" ? "pending" : "",
+      text: !quality || quality === "UNKNOWN" ? "Not rated yet" : waTitleish(quality) },
+    { label: "Daily sending limit", tone: "",
+      text: limit ? `${WA_LIMIT_LABELS[limit] || waTitleish(limit)} customers / day` : "Unknown" }
+  ];
+}
+
+// Plain-language reasons a template can sit "In review", plus anything Meta's
+// own health check says is stopping this number from sending.
+function waPendingReasons(health, pendingCount) {
+  const reasons = [];
+  const review = String(health.accountReview || "").toUpperCase();
+  const name = String(health.nameStatus || "").toUpperCase();
+  const verification = String(health.businessVerification || "").toUpperCase();
+  if (review === "PENDING") reasons.push({ tone: "pending", title: "Meta is still reviewing this business account",
+    text: "A newly connected WhatsApp account goes through a one-time review by Meta, and its templates stay In review until that finishes — usually within 24 hours, sometimes a few days. There is nothing to fix; approvals show up here on their own." });
+  if (review === "REJECTED") reasons.push({ tone: "warn", title: "Meta rejected this business account",
+    text: "Templates cannot be approved while the account is rejected. Open Business Support Home in Meta (business.facebook.com/business-support-home) to see the reason and request a review." });
+  if (name === "PENDING_REVIEW") reasons.push({ tone: "pending", title: "The display name is under review",
+    text: "Meta checks that the display name matches the business. Sending can be limited until it is approved." });
+  if (["DECLINED", "EXPIRED", "NON_EXISTS", "NONE"].includes(name)) reasons.push({ tone: "warn", title: "The display name is not approved",
+    text: "In WhatsApp Manager → Phone numbers, set a display name that matches your business name, then wait for Meta to approve it." });
+  for (const issue of health.issues || []) {
+    if (issue.severity === "info") continue;
+    reasons.push({ tone: issue.severity === "blocked" ? "warn" : "pending", title: issue.description || "Meta reported a problem with this account", text: issue.solution || "" });
+  }
+  if (verification && verification !== "VERIFIED") reasons.push({ tone: "info", title: "Business not verified yet",
+    text: "Not required for template approval, but verifying the business in Meta Business Settings raises the daily sending limit above the starter tier." });
+  if (pendingCount && !reasons.some((reason) => reason.tone !== "info")) reasons.push({ tone: "info", title: "Nothing on the account is holding templates back",
+    text: "Meta's template review normally takes minutes to 24 hours. If one has been pending longer than that, delete it and resubmit with clear, real wording — test text such as \"hi test\" is often held back or rejected." });
+  return reasons;
+}
+
+function waHealthPanel(account, pendingCount) {
+  const health = state.waHealth;
+  const managerUrl = `https://business.facebook.com/wa/manage/home/${account?.wabaId ? `?waba_id=${encodeURIComponent(account.wabaId)}` : ""}`;
+  const head = `<div class="wa-mgmt-head"><h3>Account health</h3><div class="wa-head-actions">
+      <a href="${escapeAttr(managerUrl)}" target="_blank" rel="noopener">Open in WhatsApp Manager ↗</a>
+      ${health && !health.loading ? `<button type="button" class="secondary slim" id="waHealthCheck">Check again</button>` : ""}
+    </div></div>`;
+  if (!health || health.loading) return `<div class="account-block wa-health">${head}<p class="muted">Checking this account with Meta…</p></div>`;
+  if (health.error) return `<div class="account-block wa-health">${head}<p class="bad">Couldn't check with Meta: ${escapeHtml(health.error)}</p></div>`;
+  const nothingRead = !health.accountReview && !health.canSend && !health.nameStatus && (health.unreadable || []).length;
+  const reasons = waPendingReasons(health, pendingCount);
+  return `<div class="account-block wa-health">${head}
+    <div class="wa-health-grid">${waHealthRows(health).map((row) => `<div class="wa-health-item"><span>${escapeHtml(row.label)}</span><strong class="wa-tone-${row.tone || "none"}">${escapeHtml(row.text)}</strong></div>`).join("")}</div>
+    ${nothingRead ? `<p class="bad" style="margin-top:10px">Meta didn't return this account's details: ${escapeHtml(health.unreadable[0])}</p>` : ""}
+    ${reasons.length ? `<div class="wa-reasons"><h4>${pendingCount ? `Why ${pendingCount === 1 ? "a template is" : `${pendingCount} templates are`} still pending` : "What Meta is reporting"}</h4>
+      ${reasons.map((reason) => `<div class="wa-reason-item wa-tone-bg-${reason.tone}"><strong>${escapeHtml(reason.title)}</strong>${reason.text ? `<p>${escapeHtml(reason.text)}</p>` : ""}</div>`).join("")}</div>` : ""}
+    <p class="field-help">Checked with Meta ${escapeHtml(new Date(health.checkedAt).toLocaleString())}.</p>
+  </div>`;
+}
+
 function whatsappView() {
   const node = el(`<div class="whatsapp-view"></div>`);
   if (!state.whatsapp) {
@@ -6748,6 +6831,23 @@ function whatsappView() {
     .wa-pv-buttons{margin-top:4px;display:grid;gap:4px}
     .wa-pv-btn{background:#fff;border-radius:8px;text-align:center;color:#027eb5;font-size:14px;font-weight:500;padding:9px;box-shadow:0 1px .5px rgba(11,20,26,.13)}
     .dialog.wa-preview-modal .dialog-content{min-width:min(340px,80vw)}
+    .whatsapp-view .wa-head-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+    .whatsapp-view .wa-head-actions a{font-weight:600;color:#1a7f37;text-decoration:none;font-size:13px}
+    .whatsapp-view .wa-head-actions a:hover{text-decoration:underline}
+    .whatsapp-view .wa-health-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px;margin-top:12px}
+    .whatsapp-view .wa-health-item{border:1px solid #eceff3;border-radius:10px;padding:8px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
+    .whatsapp-view .wa-health-item span{font-size:12px;color:#6b7280}
+    .whatsapp-view .wa-health-item strong{font-size:14px;color:#1b2942;overflow-wrap:anywhere}
+    .whatsapp-view .wa-tone-ok{color:#1a7f37 !important}
+    .whatsapp-view .wa-tone-pending{color:#9a5b00 !important}
+    .whatsapp-view .wa-tone-warn{color:#b42318 !important}
+    .whatsapp-view .wa-reasons{margin-top:14px}
+    .whatsapp-view .wa-reasons h4{margin:0 0 8px;font-size:14px}
+    .whatsapp-view .wa-reason-item{border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:13px}
+    .whatsapp-view .wa-reason-item p{margin:4px 0 0;color:#44505c;line-height:1.45}
+    .whatsapp-view .wa-tone-bg-pending{background:#fff7eb;border-left:3px solid #e0a33b}
+    .whatsapp-view .wa-tone-bg-warn{background:#fdf0ef;border-left:3px solid #d9534f}
+    .whatsapp-view .wa-tone-bg-info{background:#f1f6fd;border-left:3px solid #6b9be0}
   </style>`;
 
   if (wa.config && !wa.config.configured) {
@@ -6770,6 +6870,10 @@ function whatsappView() {
   const tab = state.campaignsTab || "templates";
   const templates = wa.templates || [];
   const approved = templates.filter((t) => /approved/i.test(t.status || ""));
+  const pendingTemplateCount = templates.filter((t) => !/^(APPROVED|REJECTED|DISABLED|PAUSED)$/i.test(String(t.status || ""))).length;
+  // Ask Meta once per visit why things might be held up; "Check again" and
+  // "Refresh from Meta" re-run it.
+  if (state.waHealth === undefined) { state.waHealth = { loading: true }; loadWhatsAppHealth(); }
 
   let tabHtml = "";
   if (tab === "templates") {
@@ -6916,6 +7020,7 @@ function whatsappView() {
       ${account.tokenExpiresAt ? whatsappStatusChip("Token expires " + new Date(account.tokenExpiresAt).toLocaleDateString(), false) : whatsappStatusChip("Token: no expiry", true)}
       <button type="button" class="secondary slim" id="waDisconnectBtn" style="float:right">Disconnect</button></p>
     </div>
+    ${tab === "analytics" ? "" : waHealthPanel(account, pendingTemplateCount)}
     <div class="wa-tabs">
       <button type="button" class="wa-tab ${tab === "templates" ? "active" : ""}" data-watab="templates">Templates</button>
       <button type="button" class="wa-tab ${tab === "send" ? "active" : ""}" data-watab="send">Send campaign</button>
@@ -6972,13 +7077,19 @@ function wireWhatsApp(node) {
 
   node.querySelector("#waDisconnectBtn")?.addEventListener("click", async () => {
     if (!window.confirm("Disconnect this WhatsApp number? You can reconnect later.")) return;
-    try { await api("/api/whatsapp/disconnect", { method: "POST", body: {} }); setMessage("WhatsApp disconnected."); await loadWhatsAppOverview(); }
+    try { await api("/api/whatsapp/disconnect", { method: "POST", body: {} }); state.waHealth = undefined; setMessage("WhatsApp disconnected."); await loadWhatsAppOverview(); }
     catch (err) { setMessage(err.message, true); }
   });
 
+  node.querySelector("#waHealthCheck")?.addEventListener("click", () => { state.waHealth = { loading: true }; render(); loadWhatsAppHealth(); });
+
   node.querySelector("#waRefreshTemplates")?.addEventListener("click", async () => {
-    try { const r = await api("/api/whatsapp/templates"); if (state.whatsapp) state.whatsapp.templates = r.templates; render(); setMessage("Templates refreshed."); }
-    catch (err) { setMessage(err.message, true); }
+    try {
+      const r = await api("/api/whatsapp/templates");
+      if (state.whatsapp) state.whatsapp.templates = r.templates;
+      setMessage("Templates refreshed from Meta.");
+      loadWhatsAppHealth();
+    } catch (err) { setMessage(err.message, true); }
   });
 
   node.querySelector("#waRefreshAnalytics")?.addEventListener("click", () => loadWhatsAppOverview());

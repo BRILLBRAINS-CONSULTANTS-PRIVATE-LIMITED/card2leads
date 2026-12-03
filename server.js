@@ -6427,6 +6427,76 @@ async function whatsappSyncTemplates(account) {
   return withWabaRepair(account, (resolved) => whatsappSyncTemplatesCore(resolved));
 }
 
+// Live account health straight from Meta: the states that decide whether
+// templates leave "In review" (business account review, display name) and
+// whether the number can send at all (Meta's health_status, which names each
+// problem with its own description and suggested fix). Fields are read in
+// small groups so one field Meta does not return cannot hide the others.
+async function whatsappAccountHealth(account, allowRepair = true) {
+  const token = whatsappAccountToken(account);
+  if (!token) throw new Error("This connection has no access token. Disconnect and connect the number again.");
+  const read = async (pathAndQuery) => {
+    try { return { ok: true, data: await graphApi(pathAndQuery, { token }) }; }
+    catch (err) { return { ok: false, error: err.message, code: Number(err?.graph?.code) || 0 }; }
+  };
+  const waba = await read(`${account.waba_id}?fields=id,name,account_review_status`);
+  if (!waba.ok && waba.code === 100 && allowRepair) {
+    const repaired = await whatsappRepairWaba(account).catch(() => null);
+    if (repaired && repaired.waba_id !== account.waba_id) return whatsappAccountHealth(repaired, false);
+  }
+  const [verification, wabaHealth, phone, phoneHealth] = await Promise.all([
+    read(`${account.waba_id}?fields=business_verification_status`),
+    read(`${account.waba_id}?fields=health_status`),
+    read(`${account.phone_number_id}?fields=display_phone_number,verified_name,name_status,quality_rating,messaging_limit_tier,code_verification_status,platform_type`),
+    read(`${account.phone_number_id}?fields=health_status`)
+  ]);
+  // The number-level health check walks the whole chain (number, WABA,
+  // business, app), so prefer it and fall back to the WABA-level one.
+  const health = (phoneHealth.ok && phoneHealth.data.health_status) || (wabaHealth.ok && wabaHealth.data.health_status) || null;
+  const issues = [];
+  const seen = new Set();
+  for (const entity of (health && Array.isArray(health.entities) ? health.entities : [])) {
+    const severity = entity.can_send_message === "BLOCKED" ? "blocked" : entity.can_send_message === "LIMITED" ? "limited" : "info";
+    for (const item of (Array.isArray(entity.errors) ? entity.errors : [])) {
+      const key = `${item.error_code}|${item.error_description}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      issues.push({ entity: entity.entity_type || "", severity, code: item.error_code || "", description: item.error_description || "", solution: item.possible_solution || "" });
+    }
+    for (const info of (Array.isArray(entity.additional_info) ? entity.additional_info : [])) {
+      const text = typeof info === "string" ? info : JSON.stringify(info);
+      if (seen.has(text)) continue;
+      seen.add(text);
+      issues.push({ entity: entity.entity_type || "", severity: "info", code: "", description: text, solution: "" });
+    }
+  }
+  const number = phone.ok ? phone.data : {};
+  const result = {
+    checkedAt: now(),
+    wabaId: account.waba_id,
+    canSend: (health && health.can_send_message) || "",
+    accountReview: waba.ok ? String(waba.data.account_review_status || "") : "",
+    businessVerification: verification.ok ? String(verification.data.business_verification_status || "") : "",
+    displayName: number.verified_name || account.verified_name || "",
+    nameStatus: String(number.name_status || ""),
+    qualityRating: String(number.quality_rating || ""),
+    messagingLimit: String(number.messaging_limit_tier || ""),
+    codeVerification: String(number.code_verification_status || ""),
+    platformType: String(number.platform_type || ""),
+    issues,
+    unreadable: [waba, verification, wabaHealth, phone, phoneHealth].filter((item) => !item.ok).map((item) => item.error)
+  };
+  // Keep the stored copy current so lists and the admin panel do not show the
+  // state from the day the number was connected.
+  if (pgPool) {
+    await pgPool.query(
+      "update whatsapp_accounts set review_status=coalesce(nullif($2,''),review_status), quality_rating=coalesce(nullif($3,''),quality_rating), messaging_limit_tier=coalesce(nullif($4,''),messaging_limit_tier), verified_name=coalesce(nullif($5,''),verified_name), updated_at=$6 where id=$1",
+      [account.id, result.accountReview, result.qualityRating, result.messagingLimit, number.verified_name || "", now()]
+    ).catch(() => {});
+  }
+  return result;
+}
+
 // Per-ORGANISATION enablement, controlled from the admin panel. An org whose
 // owner email is in WHATSAPP_FEATURE_EMAILS is enabled by default (seeds the
 // tech account); the admin panel adds/removes other org IDs in app_settings.
@@ -6741,7 +6811,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "campaigns-templates-2026-12-03",
+        build: "campaigns-health-2026-12-03",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -7539,6 +7609,10 @@ async function handleApi(req, res, pathname) {
       const account = await whatsappAccountForOrg(user.organisationId);
       if (!account || account.status !== "connected") return error(res, 400, "Connect a WhatsApp number first.");
 
+      if (pathname === "/api/whatsapp/health" && req.method === "GET") {
+        try { return send(res, 200, await whatsappAccountHealth(account)); }
+        catch (err) { return error(res, 400, err.message); }
+      }
       if (pathname === "/api/whatsapp/templates" && req.method === "GET") {
         try { return send(res, 200, { templates: await whatsappSyncTemplates(account) }); }
         catch (err) { return error(res, 400, err.message); }
