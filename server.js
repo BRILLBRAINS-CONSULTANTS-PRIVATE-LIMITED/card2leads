@@ -2391,17 +2391,29 @@ function emailDeliveryEnabled() {
   return Boolean(process.env.RESEND_API_KEY || process.env.SENDGRID_API_KEY);
 }
 
+function escapeEmailHtml(value) {
+  return String(value || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
 async function deliverAccountEmail(type, email, link) {
   const invitation = type === "client-invitation";
+  // An account that has never had a password (signed up with Google) is
+  // creating one, not resetting one - and must not think we want their Gmail
+  // password.
+  const setPassword = type === "set-password";
   const subject = type === "verify-email"
     ? "Verify your Card2Leads account"
-    : invitation ? "You're invited to Card2Leads" : "Reset your Card2Leads password";
+    : invitation ? "You're invited to Card2Leads"
+      : setPassword ? "Create your Card2Leads password" : "Reset your Card2Leads password";
   const html = `
     <p>${type === "verify-email"
       ? "Please verify your Card2Leads account."
       : invitation ? "An administrator created your Card2Leads workspace. Use this link to choose a password and accept the invitation."
-        : "Use this link to reset your Card2Leads password."}</p>
+        : setPassword
+          ? `Use this link to create a Card2Leads password for <strong>${escapeEmailHtml(email)}</strong>. After that you can sign in on any phone or computer with this email and the new password.`
+          : "Use this link to reset your Card2Leads password."}</p>
     <p><a href="${link}">${link}</a></p>
+    ${setPassword ? "<p>This is a new password for Card2Leads only. It is not your Gmail or Google password, and it does not change it. Continue with Google keeps working too.</p><p>The link works once and expires in 24 hours.</p>" : ""}
     <p>If you did not request this, you can ignore this email.</p>
   `;
   if (process.env.RESEND_API_KEY) {
@@ -5471,7 +5483,13 @@ async function handleAdminApi(req, res, pathname) {
     const summary = clientSummary(db, org, await ledgerUsageForClient(org.id));
     const users = db.users
       .filter((u) => u.organisationId === org.id)
-      .map((u) => ({ id: u.id, name: u.name, email: u.email, phone: u.phone || null, status: u.status, createdAt: u.createdAt }));
+      .map((u) => ({
+        id: u.id, name: u.name, email: u.email, phone: u.phone || null, status: u.status, createdAt: u.createdAt,
+        // How this person can sign in - never the password itself.
+        hasPassword: Boolean(u.passwordHash),
+        googleLinked: Boolean(u.googleSubject),
+        passwordLinkPending: Boolean(u.passwordResetToken && new Date(u.passwordResetExpiresAt || 0) > new Date())
+      }));
     const google = db.googleConnections.find((g) => g.organisationId === org.id);
     const [ledger, notes, payments, subscriptions, events] = await Promise.all([
       pgPool.query("select * from usage_ledger where client_id = $1 order by created_at desc limit 100", [clientId]),
@@ -5600,6 +5618,48 @@ async function handleAdminApi(req, res, pathname) {
       await saveDb(db);
       await adminAudit(admin, { clientId, action: "CONTACTS_BULK_UPDATED", newValue: { updated, columns: plan.columns }, reason });
       return send(res, 200, { applied: true, updated, ...summary });
+    }
+
+    // Emails one of the client's users a one-time link to create (or reset)
+    // their Card2Leads password. The admin never sees or chooses the password:
+    // the user picks it on the link, so it is never their Gmail password and
+    // nobody else knows it.
+    if (action === "send-password-link") {
+      const target = db.users.find((u) => u.id === String(body.userId || "") && u.organisationId === org.id);
+      if (!target) return error(res, 404, "User not found in this client.");
+      if (target.status !== "active") return error(res, 400, "This user is not active, so they can't sign in yet.");
+      const email = String(target.email || "").trim().toLowerCase();
+      if (!email.includes("@")) return error(res, 400, "This user signs in with WhatsApp and has no email address, so a password can't be used.");
+      if (!emailDeliveryEnabled()) return error(res, 400, "Email sending isn't configured on the server (RESEND_API_KEY or SENDGRID_API_KEY), so the link can't be emailed.");
+      const firstPassword = !target.passwordHash;
+      const token = randomToken("reset");
+      const previous = { passwordResetExpiresAt: target.passwordResetExpiresAt || "" };
+      const previousToken = target.passwordResetToken || "";
+      target.passwordResetToken = token;
+      target.passwordResetExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      target.updatedAt = now();
+      const link = buildLink(req, `/?resetToken=${encodeURIComponent(token)}`);
+      try {
+        await deliverAccountEmail(firstPassword ? "set-password" : "password-reset", email, link);
+      } catch (err) {
+        target.passwordResetToken = previousToken;
+        target.passwordResetExpiresAt = previous.passwordResetExpiresAt;
+        return error(res, 502, `The email could not be sent: ${err.message}`);
+      }
+      await saveDb(db);
+      await adminAudit(admin, {
+        clientId,
+        action: firstPassword ? "PASSWORD_SETUP_LINK_SENT" : "PASSWORD_RESET_LINK_SENT",
+        previousValue: previous,
+        newValue: { userId: target.id, email, expiresAt: target.passwordResetExpiresAt },
+        reason: reason || null
+      }).catch(() => {});
+      return send(res, 200, {
+        ok: true,
+        message: firstPassword
+          ? `Emailed ${email} a link to create a Card2Leads password. It works once and expires in 24 hours.`
+          : `Emailed ${email} a password reset link. It works once and expires in 24 hours. Their current password keeps working until they use it.`
+      });
     }
 
     // The client's GST / billing details for their invoices. An admin can set
@@ -6811,7 +6871,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "account-password-2026-12-03",
+        build: "account-password-admin-2026-12-03",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -7051,7 +7111,8 @@ async function handleApi(req, res, pathname) {
       if (!rateLimit(req, res, "auth-login", 12, 15 * 60 * 1000)) return;
       const body = await readJson(req);
       const email = String(body.email || "").trim().toLowerCase();
-      const user = db.users.find((u) => u.email === email);
+      // Phone sign-ups have a blank email, so a blank email must match no one.
+      const user = email.includes("@") ? db.users.find((u) => u.email === email && u.status !== "deleted") : undefined;
       // Always run a scrypt comparison (against a dummy hash when there is no user or
       // no stored password) so response time does not leak whether the email exists.
       const passwordOk = verifyPassword(
@@ -7196,15 +7257,20 @@ async function handleApi(req, res, pathname) {
       if (!rateLimit(req, res, "auth-forgot", 6, 15 * 60 * 1000)) return;
       const body = await readJson(req);
       const email = String(body.email || "").trim().toLowerCase();
-      const user = db.users.find((u) => u.email === email && u.status !== "deleted");
+      // Phone sign-ups have no email; a blank address must never match them.
+      const user = email.includes("@") ? db.users.find((u) => u.email === email && u.status !== "deleted") : null;
       let resetLink = "";
       if (user) {
+        // A Google sign-up asking here is creating its first password: it gets
+        // the "create a password" email (not their Gmail password) and a day to
+        // use it. An existing password keeps the short reset window.
+        const firstPassword = !user.passwordHash && user.status === "active";
         const token = randomToken("reset");
         user.passwordResetToken = token;
-        user.passwordResetExpiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+        user.passwordResetExpiresAt = new Date(Date.now() + (firstPassword ? 24 : 1) * 60 * 60 * 1000).toISOString();
         user.updatedAt = now();
         resetLink = buildLink(req, `/?resetToken=${encodeURIComponent(token)}`);
-        await deliverAccountEmail("password-reset", email, resetLink);
+        await deliverAccountEmail(firstPassword ? "set-password" : "password-reset", email, resetLink);
         audit(db, user, "user.password_reset_requested", "user", user.id);
         await saveDb(db);
       }
@@ -9558,6 +9624,11 @@ async function handleApi(req, res, pathname) {
     if (req.method === "POST" && pathname === "/api/account/password") {
       if (!rateLimit(req, res, "account-password", 8, 15 * 60 * 1000)) return;
       const body = await readJson(req);
+      // Email + password sign-in needs an email to type in. Phone (WhatsApp)
+      // sign-ups don't have one, so a password would be unusable.
+      if (!String(user.email || "").includes("@")) {
+        return error(res, 400, "This account signs in with WhatsApp and has no email address, so a password can't be used with it. Keep using Continue with WhatsApp.");
+      }
       const hadPassword = Boolean(user.passwordHash);
       if (hadPassword) {
         const currentOk = verifyPassword(String(body.currentPassword || ""), user.passwordHash);

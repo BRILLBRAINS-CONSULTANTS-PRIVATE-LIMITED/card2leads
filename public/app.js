@@ -908,6 +908,7 @@ function authFormMarkup(isSignup, isForgot, isReset) {
         <button type="submit">${isReset ? "Update password" : isForgot ? "Send reset link" : isSignup ? "Create account" : "Log in"}</button>
       </div>
       ${state.authMode === "login" ? `<button type="button" class="link-button" data-auth-mode="forgot">Forgot password?</button><p class="field-help auth-hint">Signed up with Google? Use Continue with Google, or tap Forgot password to create a password for that same email.</p>` : ""}
+      ${isReset ? `<p class="field-help auth-hint">Choose a new password for Card2Leads only. Don't reuse your Gmail or Google password. If you signed up with Google, Continue with Google keeps working too.</p>` : ""}
       ${isForgot ? `<p class="field-help auth-hint">Signed up with Google? Enter that Google email — the link lets you create a password, and you keep Google sign-in too.</p>` : ""}
       ${state.authMode === "login" && state.pendingVerificationEmail ? `<button type="button" class="secondary resend-verification" data-resend-verification>Resend verification email</button>` : ""}
       ${isForgot || isReset ? `<button type="button" class="link-button" data-auth-mode="login">Back to login</button>` : ""}
@@ -7910,13 +7911,21 @@ function signInMethodsBlockHtml() {
     user.googleLinked ? "Google" : "",
     hasPassword ? "Email + password" : ""
   ].filter(Boolean);
+  if (!String(user.email || "").includes("@")) {
+    return `
+    <div class="account-block signin-methods-block">
+      <h3>Sign-in &amp; password</h3>
+      <p class="muted">This account signs in with a WhatsApp code and has no email address, so a password can't be used with it. Keep using Continue with WhatsApp on any device.</p>
+    </div>
+  `;
+  }
   return `
     <div class="account-block signin-methods-block">
       <h3>Sign-in &amp; password</h3>
       <p class="muted">You sign in with <strong>${escapeHtml(methods.join(" or ") || "a one-time code")}</strong> as ${escapeHtml(user.email || "")}.</p>
       ${hasPassword
         ? `<p class="muted">Change your password below. Other devices will be signed out; this one stays signed in.</p>`
-        : `<p class="muted">Set a password to also sign in with <strong>${escapeHtml(user.email || "")}</strong> and a password on any phone or computer.${user.googleLinked ? " Continue with Google keeps working too." : ""}</p>`}
+        : `<p class="muted">Set a password to also sign in with <strong>${escapeHtml(user.email || "")}</strong> and a password on any phone or computer.${user.googleLinked ? " This is a new password for Card2Leads only, not your Gmail password, and Continue with Google keeps working too." : ""}</p>`}
       <form id="passwordForm" class="billing-profile-form" autocomplete="on">
         <input type="email" name="username" value="${escapeAttr(user.email || "")}" autocomplete="username" hidden />
         ${hasPassword ? `<label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required /></label>` : ""}

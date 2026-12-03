@@ -436,8 +436,8 @@
     var pct = u.limit ? Math.min(100, Math.round((u.used / u.limit) * 100)) : 0;
     var meterClass = pct >= 100 ? "danger" : pct >= 80 ? "warn" : "";
 
-    var usersHtml = c.users.length ? '<table class="mini-table"><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Status</th></tr></thead><tbody>' +
-      c.users.map(function (x) { return "<tr><td>" + esc(x.name) + "</td><td>" + esc(x.email) + "</td><td>" + esc(x.phone || "—") + "</td><td>" + esc(x.status) + "</td></tr>"; }).join("") +
+    var usersHtml = c.users.length ? '<table class="mini-table"><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Status</th><th>Sign-in</th></tr></thead><tbody>' +
+      c.users.map(function (x) { return "<tr><td>" + esc(x.name) + "</td><td>" + esc(x.email) + "</td><td>" + esc(x.phone || "—") + "</td><td>" + esc(x.status) + "</td><td>" + signInCell(x) + "</td></tr>"; }).join("") +
       "</tbody></table>" : '<div class="empty-mini">No users.</div>';
 
     var timeline = (c.timeline && c.timeline.length) ?
@@ -584,6 +584,24 @@
           '<button data-act="initiate-deletion" class="danger">Initiate Deletion</button>' +
         '</div></div>' +
       '</div>';
+  }
+
+  // How a client's user signs in, plus the one action an admin can take on
+  // it: email them a link to create (or reset) their own Card2Leads password.
+  // The admin never sees or sets the password itself.
+  function signInCell(u) {
+    var methods = [];
+    if (u.googleLinked) methods.push("Google");
+    if (u.hasPassword) methods.push("Password");
+    if (u.phone && !u.email) methods.push("WhatsApp");
+    var badge = '<span class="badge ' + (u.hasPassword ? "b-paid" : "b-reg") + '">' + esc(methods.join(" + ") || "—") + "</span>";
+    var pending = u.passwordLinkPending ? ' <span class="badge b-warn" title="A password link was sent and has not been used yet">link sent</span>' : "";
+    var canEmail = u.status === "active" && String(u.email || "").indexOf("@") > 0;
+    var button = canEmail
+      ? ' <button type="button" class="linkish" data-act="password-link" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '" data-has-password="' + (u.hasPassword ? "1" : "") + '">' +
+        (u.hasPassword ? "Send reset link" : "Send set-password link") + "</button>"
+      : "";
+    return badge + pending + button;
   }
 
   // The date an invoice prints, with the payment date beside it when the two
@@ -785,6 +803,22 @@
         note: { kind: "warn", text: "The payment provider will stop renewal at the end of the current billing period. Access and credits remain active until then." },
         fields: [{ key: "reason", type: "text", label: "Reason", required: true, placeholder: "Why cancel?" }]
       };
+      case "password-link": {
+        var plEmail = btn ? btn.getAttribute("data-email") : "";
+        var plHas = btn ? btn.getAttribute("data-has-password") === "1" : false;
+        return {
+          endpoint: "send-password-link",
+          title: plHas ? "Email a password reset link" : "Email a set-password link",
+          submitLabel: "Send email", brand: true,
+          sub: "To " + plEmail,
+          note: { kind: "info", text: plHas
+            ? "They get a one-time link (valid 24 hours) to choose a new Card2Leads password. Their current password keeps working until they use it. You never see the password."
+            : "They get a one-time link (valid 24 hours) to create a Card2Leads password for this email. It is a new password for Card2Leads only, not their Gmail password, and Continue with Google keeps working. Other devices stay signed in. You never see the password." },
+          payload: { userId: btn ? btn.getAttribute("data-user") : "" },
+          showMessage: true,
+          fields: [{ key: "reason", type: "text", label: "Reason (optional)", placeholder: "e.g. Client asked to sign in on a second phone" }]
+        };
+      }
       case "resend-invitation": return {
         endpoint: "resend-invitation", title: "Resend Client Invitation", submitLabel: "Send invitation", brand: true,
         sub: "Generates a new seven-day setup link; the previous link stops working.", fields: []
@@ -998,6 +1032,7 @@
         var result = await api("/api/admin/clients/" + encodeURIComponent(c.clientId) + "/" + spec.endpoint, { method: "POST", body: payload });
         close();
         if (result.invitationLink) window.prompt("Email delivery is not configured. Copy this setup link:", result.invitationLink);
+        if (spec.showMessage && result.message) window.alert(result.message);
         if (refresh) refresh();
       } catch (err) {
         errBox.hidden = false; errBox.textContent = err.message || "Action failed.";
