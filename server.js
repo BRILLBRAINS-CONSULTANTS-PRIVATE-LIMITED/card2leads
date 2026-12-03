@@ -6811,7 +6811,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "campaigns-health-2026-12-03",
+        build: "account-password-2026-12-03",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -7223,6 +7223,9 @@ async function handleApi(req, res, pathname) {
       const passwordError = validatePasswordStrength(body.password);
       if (passwordError) return error(res, 400, passwordError);
       const acceptingInvitation = user.status === "pending_invitation";
+      // A Google-only account creating its first password keeps its other devices
+      // signed in; replacing an existing password still revokes every session.
+      const hadPassword = Boolean(user.passwordHash);
       user.passwordHash = hashPassword(String(body.password));
       if (acceptingInvitation) {
         user.status = "active";
@@ -7231,8 +7234,8 @@ async function handleApi(req, res, pathname) {
       user.passwordResetToken = "";
       user.passwordResetExpiresAt = "";
       user.updatedAt = now();
-      db.sessions = db.sessions.filter((s) => s.userId !== user.id);
-      audit(db, user, "user.password_reset_completed", "user", user.id);
+      if (hadPassword) db.sessions = db.sessions.filter((s) => s.userId !== user.id);
+      audit(db, user, hadPassword ? "user.password_reset_completed" : "user.password_created", "user", user.id);
       await saveDb(db);
       if (acceptingInvitation) {
         await recordProductEvent({ name: "invitation_accepted", clientId: user.organisationId, userId: user.id, source: "invitation", idempotencyKey: `invitation_accepted:${user.id}` });
@@ -9550,6 +9553,38 @@ async function handleApi(req, res, pathname) {
       return send(res, 200, { requested: true, requestedAt });
     }
 
+    // Set a first password (e.g. on a Google sign-up) or change the current one,
+    // so the same email can also sign in with email + password on any device.
+    if (req.method === "POST" && pathname === "/api/account/password") {
+      if (!rateLimit(req, res, "account-password", 8, 15 * 60 * 1000)) return;
+      const body = await readJson(req);
+      const hadPassword = Boolean(user.passwordHash);
+      if (hadPassword) {
+        const currentOk = verifyPassword(String(body.currentPassword || ""), user.passwordHash);
+        if (!currentOk) return error(res, 400, "Your current password is incorrect.");
+      }
+      const passwordError = validatePasswordStrength(body.password);
+      if (passwordError) return error(res, 400, passwordError);
+      if (hadPassword && verifyPassword(String(body.password), user.passwordHash)) {
+        return error(res, 400, "Choose a password different from your current one.");
+      }
+      user.passwordHash = hashPassword(String(body.password));
+      user.passwordResetToken = "";
+      user.passwordResetExpiresAt = "";
+      user.updatedAt = now();
+      // Changing a password signs out every other device; creating the first
+      // one leaves them alone. This device stays signed in either way.
+      if (hadPassword) db.sessions = db.sessions.filter((s) => s.userId !== user.id || s.id === session.id);
+      audit(db, user, hadPassword ? "user.password_changed" : "user.password_created", "user", user.id);
+      await saveDb(db);
+      return send(res, 200, {
+        message: hadPassword
+          ? "Password changed. Other devices have been signed out."
+          : `Password set. You can now sign in with ${user.email} and this password.`,
+        user: publicUser(user)
+      });
+    }
+
     if (req.method === "DELETE" && pathname === "/api/account") {
       const organisationId = user.organisationId;
       const organisationUserIds = new Set(db.users.filter((item) => item.organisationId === organisationId).map((item) => item.id));
@@ -9841,7 +9876,14 @@ async function createSession(req, res, db, user, redirectTo = "", extraCookies =
 }
 
 function publicUser(user) {
-  return { id: user.id, name: user.name, email: user.email, organisationId: user.organisationId };
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    organisationId: user.organisationId,
+    hasPassword: Boolean(user.passwordHash),
+    googleLinked: Boolean(user.googleSubject)
+  };
 }
 
 function normalizeExhibitionKey(value) {

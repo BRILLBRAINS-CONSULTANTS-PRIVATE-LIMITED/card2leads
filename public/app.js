@@ -907,7 +907,8 @@ function authFormMarkup(isSignup, isForgot, isReset) {
       <div class="actions">
         <button type="submit">${isReset ? "Update password" : isForgot ? "Send reset link" : isSignup ? "Create account" : "Log in"}</button>
       </div>
-      ${state.authMode === "login" ? `<button type="button" class="link-button" data-auth-mode="forgot">Forgot password?</button>` : ""}
+      ${state.authMode === "login" ? `<button type="button" class="link-button" data-auth-mode="forgot">Forgot password?</button><p class="field-help auth-hint">Signed up with Google? Use Continue with Google, or tap Forgot password to create a password for that same email.</p>` : ""}
+      ${isForgot ? `<p class="field-help auth-hint">Signed up with Google? Enter that Google email — the link lets you create a password, and you keep Google sign-in too.</p>` : ""}
       ${state.authMode === "login" && state.pendingVerificationEmail ? `<button type="button" class="secondary resend-verification" data-resend-verification>Resend verification email</button>` : ""}
       ${isForgot || isReset ? `<button type="button" class="link-button" data-auth-mode="login">Back to login</button>` : ""}
       ${state.authActionLink ? `<a class="notice-action" href="${escapeAttr(state.authActionLink)}">${escapeHtml(state.authActionText || "Open link")}</a>` : ""}
@@ -7784,6 +7785,7 @@ function accountBillingView() {
         </div>
       </div>
       <div class="account-grid">
+        ${signInMethodsBlockHtml()}
         <div class="account-block">
           <h3>Google Sheets</h3>
           <p class="muted">${google.sheetsConnected ? `${google.needsReconnect ? "This older connection has broad access. Disconnect and reconnect it below to switch to file-limited access." : `Connected${google.googleEmail ? ` as ${escapeHtml(google.googleEmail)}` : ""} with file-limited access.`} Tokens are encrypted on the server.` : "Not connected. You can still download Excel/CSV files."}</p>
@@ -7857,6 +7859,7 @@ function accountBillingView() {
     } catch (err) { if (status) { status.textContent = err.message; status.classList.add("bad"); } }
   });
   loadInvoiceList(node);
+  wireSignInMethods(node);
   node.querySelectorAll(".disconnectGoogleAccount").forEach((btn) => btn.addEventListener("click", () => {
     state.modal = {
       title: "Disconnect Google?",
@@ -7896,6 +7899,58 @@ function accountBillingView() {
     render();
   });
   return node;
+}
+
+// "Sign-in & password": lets a Google sign-up add an email + password login
+// for the same email (and anyone else change theirs) without leaving the app.
+function signInMethodsBlockHtml() {
+  const user = state.user || {};
+  const hasPassword = Boolean(user.hasPassword);
+  const methods = [
+    user.googleLinked ? "Google" : "",
+    hasPassword ? "Email + password" : ""
+  ].filter(Boolean);
+  return `
+    <div class="account-block signin-methods-block">
+      <h3>Sign-in &amp; password</h3>
+      <p class="muted">You sign in with <strong>${escapeHtml(methods.join(" or ") || "a one-time code")}</strong> as ${escapeHtml(user.email || "")}.</p>
+      ${hasPassword
+        ? `<p class="muted">Change your password below. Other devices will be signed out; this one stays signed in.</p>`
+        : `<p class="muted">Set a password to also sign in with <strong>${escapeHtml(user.email || "")}</strong> and a password on any phone or computer.${user.googleLinked ? " Continue with Google keeps working too." : ""}</p>`}
+      <form id="passwordForm" class="billing-profile-form" autocomplete="on">
+        <input type="email" name="username" value="${escapeAttr(user.email || "")}" autocomplete="username" hidden />
+        ${hasPassword ? `<label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required /></label>` : ""}
+        <label>${hasPassword ? "New password" : "Password"}<input name="password" type="password" autocomplete="new-password" required /><span class="field-help">At least 10 characters with uppercase, lowercase, a number and a symbol.</span></label>
+        <label>Confirm password<input name="confirmPassword" type="password" autocomplete="new-password" required /></label>
+        <div class="actions"><button type="submit">${hasPassword ? "Change password" : "Set password"}</button><span class="choice-settings-status" id="passwordStatus"></span></div>
+      </form>
+    </div>
+  `;
+}
+
+function wireSignInMethods(node) {
+  const form = node.querySelector("#passwordForm");
+  if (!form) return;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const status = node.querySelector("#passwordStatus");
+    const button = form.querySelector('button[type="submit"]');
+    const data = Object.fromEntries(new FormData(form).entries());
+    const showError = (text) => { if (status) { status.textContent = text; status.classList.add("bad"); } };
+    if (status) { status.textContent = ""; status.classList.remove("bad"); }
+    if (String(data.password || "") !== String(data.confirmPassword || "")) return showError("The two passwords don't match.");
+    if (button) button.disabled = true;
+    if (status) status.textContent = "Saving…";
+    try {
+      const result = await api("/api/account/password", { method: "POST", body: { password: data.password, currentPassword: data.currentPassword || "" } });
+      if (result.user) state.user = { ...state.user, ...result.user };
+      setMessage(result.message || "Password saved.");
+      render();
+    } catch (err) {
+      showError(err.message);
+      if (button) button.disabled = false;
+    }
+  });
 }
 
 function statusLabel(status) {
