@@ -6472,6 +6472,179 @@ function waBodyVarCount(template) {
   return max;
 }
 
+// ---- Campaigns: template builder helpers --------------------------------
+// Language codes Meta accepts for message templates. Same name + a different
+// language is a language variant of one template.
+const WA_LANGUAGES = [
+  ["en_US", "English (US)"], ["en_GB", "English (UK)"], ["en", "English"],
+  ["hi", "Hindi"], ["mr", "Marathi"], ["gu", "Gujarati"], ["ta", "Tamil"], ["te", "Telugu"],
+  ["kn", "Kannada"], ["ml", "Malayalam"], ["bn", "Bengali"], ["pa", "Punjabi"], ["ur", "Urdu"],
+  ["ar", "Arabic"], ["fr", "French"], ["de", "German"], ["es", "Spanish"], ["zh_CN", "Chinese (Simplified)"]
+];
+const waLanguageLabel = (code) => (WA_LANGUAGES.find(([value]) => value === code) || [code, code])[1];
+
+// Meta's limits for a template header sample.
+const WA_MEDIA_RULES = {
+  IMAGE: { accept: ["image/jpeg", "image/png"], maxMb: 5, label: "JPG or PNG, up to 5 MB" },
+  VIDEO: { accept: ["video/mp4", "video/3gpp"], maxMb: 16, label: "MP4, up to 16 MB" },
+  DOCUMENT: { accept: ["application/pdf"], maxMb: 100, label: "PDF, up to 100 MB" }
+};
+
+// Starting points for an SME at an exhibition. Each fills the builder; the
+// user edits before submitting, so nothing here is sent as-is.
+const WA_PRESET_TEMPLATES = [
+  { key: "stall_thanks", title: "Thanks for visiting our stall", category: "MARKETING", name: "stall_visit_thanks",
+    headerType: "TEXT", headerText: "Thank you for visiting!",
+    body: "Hi {{1}}, thank you for visiting {{2}} at the exhibition. It was great meeting you! Reply here for our catalogue or to set up a meeting.",
+    examples: ["Ravi", "BrillBrains Jewels"], footer: "Reply STOP to opt out",
+    buttons: [{ type: "QUICK_REPLY", text: "Send catalogue" }, { type: "QUICK_REPLY", text: "Book a meeting" }] },
+  { key: "catalogue", title: "Share our catalogue (PDF)", category: "MARKETING", name: "catalogue_share",
+    headerType: "DOCUMENT",
+    body: "Hi {{1}}, as promised here is our latest catalogue. Tell us which designs you like and we will share pricing.",
+    examples: ["Ravi"], footer: "Reply STOP to opt out", buttons: [{ type: "QUICK_REPLY", text: "Interested" }] },
+  { key: "meeting_followup", title: "Meeting follow-up", category: "MARKETING", name: "meeting_followup",
+    headerType: "NONE",
+    body: "Hi {{1}}, following up on our conversation at {{2}}. Would {{3}} work for a quick call to take this forward?",
+    examples: ["Ravi", "IIJS 2026", "Monday 11 AM"],
+    buttons: [{ type: "QUICK_REPLY", text: "Yes, that works" }, { type: "QUICK_REPLY", text: "Suggest another time" }] },
+  { key: "festive_offer", title: "Festive offer (image)", category: "MARKETING", name: "festive_offer",
+    headerType: "IMAGE",
+    body: "Hi {{1}}, celebrate the festive season with {{2}} off our new collection! Offer valid till {{3}} — don't miss it.",
+    examples: ["Ravi", "20%", "31 Oct"], footer: "Reply STOP to opt out",
+    buttons: [{ type: "URL", text: "View collection", url: "" }] },
+  { key: "exhibition_invite", title: "Invite to our stall", category: "MARKETING", name: "exhibition_invite",
+    headerType: "TEXT", headerText: "You're invited!",
+    body: "Hi {{1}}, we are exhibiting at {{2}}, stall {{3}}. Drop by to see our latest designs — we would love to meet you.",
+    examples: ["Ravi", "IIJS 2026", "Hall 3, B-12"], footer: "Reply STOP to opt out" },
+  { key: "order_update", title: "Order update", category: "UTILITY", name: "order_update",
+    headerType: "NONE",
+    body: "Hi {{1}}, your order {{2}} has been {{3}}. Thank you for your business!",
+    examples: ["Ravi", "#1042", "dispatched"] }
+];
+
+function waEmptyDraft() {
+  return { name: "", language: "en_US", category: "MARKETING", headerType: "NONE", headerText: "", headerExample: "",
+    mediaDataUrl: "", mediaFileName: "", mediaUrl: "", body: "", examples: {}, footer: "",
+    buttons: [{ type: "" }, { type: "" }, { type: "" }] };
+}
+function waDraft() {
+  if (!state.waDraft) state.waDraft = waEmptyDraft();
+  return state.waDraft;
+}
+function waSanitizeName(value) {
+  return String(value || "").toLowerCase().trim().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 512);
+}
+function waVarNumbers(text) {
+  const nums = [...String(text || "").matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((match) => Number(match[1]));
+  return [...new Set(nums)].sort((a, b) => a - b);
+}
+function waFillVars(text, examples) {
+  return String(text || "").replace(/\{\{\s*(\d+)\s*\}\}/g, (match, n) => {
+    const value = Array.isArray(examples) ? examples[Number(n) - 1] : (examples || {})[n];
+    return value ? String(value) : match;
+  });
+}
+// WhatsApp's own formatting (*bold*, _italic_, ~strike~), applied after
+// escaping so user text can never inject markup into the preview.
+function waFormatText(text) {
+  return escapeHtml(text)
+    .replace(/\*([^*\n]+)\*/g, "<strong>$1</strong>")
+    .replace(/_([^_\n]+)_/g, "<em>$1</em>")
+    .replace(/~([^~\n]+)~/g, "<s>$1</s>")
+    .replace(/\{\{\s*(\d+)\s*\}\}/g, '<span class="wa-pv-var">{{$1}}</span>');
+}
+function waStatusChip(status) {
+  const value = String(status || "").toUpperCase() || "UNKNOWN";
+  const tone = value === "APPROVED" ? "ok" : value === "REJECTED" || value === "DISABLED" || value === "PAUSED" ? "warn" : "pending";
+  const label = value === "APPROVED" ? "Approved" : value === "PENDING" || value === "IN_APPEAL" ? "Pending review" : value.charAt(0) + value.slice(1).toLowerCase().replace(/_/g, " ");
+  return `<span class="wa-chip ${tone}">${escapeHtml(label)}</span>`;
+}
+// spec: { header: { format, text, headerExample, fileName, hasMedia }, bodyText, examples, footerText, buttons }
+// Media itself is assigned to the <img>/<video> after render (see waApplyPreviewMedia)
+// so a multi-megabyte data URL is never pushed through an HTML string.
+function waPreviewHtml(spec) {
+  const header = spec.header || {};
+  const format = String(header.format || "NONE").toUpperCase();
+  let headerHtml = "";
+  if (format === "TEXT" && header.text) headerHtml = `<div class="wa-pv-htext">${waFormatText(waFillVars(header.text, [header.headerExample]))}</div>`;
+  else if (format === "IMAGE") headerHtml = header.hasMedia ? `<img class="wa-pv-media" data-wa-media alt="Header image">` : `<div class="wa-pv-media wa-pv-ph">Image header — attach an image</div>`;
+  else if (format === "VIDEO") headerHtml = header.hasMedia ? `<video class="wa-pv-media" data-wa-media muted playsinline controls></video>` : `<div class="wa-pv-media wa-pv-ph">Video header — attach a video</div>`;
+  else if (format === "DOCUMENT") headerHtml = `<div class="wa-pv-doc"><span class="wa-pv-docicon">PDF</span><span>${escapeHtml(header.fileName || "Attach a PDF")}</span></div>`;
+  const bodyHtml = spec.bodyText
+    ? waFormatText(waFillVars(spec.bodyText, spec.examples))
+    : `<span class="wa-pv-empty">Your message appears here as you type…</span>`;
+  const footerHtml = spec.footerText ? `<div class="wa-pv-footer">${escapeHtml(spec.footerText)}</div>` : "";
+  const buttons = (spec.buttons || []).filter((button) => button && button.type);
+  const buttonsHtml = buttons.length ? `<div class="wa-pv-buttons">${buttons.map((button) => {
+    const icon = button.type === "URL" ? "&#8599;" : button.type === "PHONE_NUMBER" ? "&#9742;" : button.type === "COPY_CODE" ? "&#10697;" : "&#8617;";
+    const label = button.type === "COPY_CODE" ? "Copy code" : (button.text || "Button");
+    return `<div class="wa-pv-btn"><span aria-hidden="true">${icon}</span> ${escapeHtml(label)}</div>`;
+  }).join("")}</div>` : "";
+  return `<div class="wa-pv"><div class="wa-pv-bubble">${headerHtml}<div class="wa-pv-body">${bodyHtml}</div>${footerHtml}<div class="wa-pv-time">12:00</div></div>${buttonsHtml}</div>`;
+}
+function waApplyPreviewMedia(container, src) {
+  const media = container?.querySelector("[data-wa-media]");
+  if (media && src && media.getAttribute("src") !== src) media.src = src;
+}
+function waDraftSpec(draft) {
+  const hasFile = Boolean(draft.mediaDataUrl || draft.mediaUrl);
+  return {
+    header: { format: draft.headerType, text: draft.headerText, headerExample: draft.headerExample,
+      fileName: draft.mediaFileName || (draft.mediaUrl ? "Linked file" : ""), hasMedia: hasFile },
+    bodyText: draft.body, examples: draft.examples, footerText: draft.footer, buttons: draft.buttons
+  };
+}
+// Meta's stored components -> builder spec (for previewing an existing template
+// or copying it into a new language).
+function waComponentsToSpec(components) {
+  let list = components;
+  if (typeof list === "string") { try { list = JSON.parse(list); } catch { list = []; } }
+  const spec = { header: null, bodyText: "", examples: [], footerText: "", buttons: [], mediaUrl: "" };
+  for (const component of Array.isArray(list) ? list : []) {
+    const type = String(component.type || "").toUpperCase();
+    if (type === "HEADER") {
+      const format = String(component.format || "TEXT").toUpperCase();
+      spec.header = { format, text: component.text || "", headerExample: (component.example?.header_text || [])[0] || "", hasMedia: false, fileName: format === "DOCUMENT" ? "document.pdf" : "" };
+      const handle = (component.example?.header_handle || [])[0];
+      if (handle && /^https?:/i.test(handle)) { spec.mediaUrl = handle; spec.header.hasMedia = true; }
+    } else if (type === "BODY") {
+      spec.bodyText = component.text || "";
+      spec.examples = (component.example?.body_text && component.example.body_text[0]) || [];
+    } else if (type === "FOOTER") spec.footerText = component.text || "";
+    else if (type === "BUTTONS") spec.buttons = (component.buttons || []).map((button) => ({
+      type: String(button.type || "").toUpperCase(), text: button.text || "", url: button.url || "",
+      phone: button.phone_number || "", code: Array.isArray(button.example) ? button.example[0] : (button.example || "")
+    }));
+  }
+  return spec;
+}
+// One example input per {{n}} in the body — Meta rejects a template whose
+// variables have no sample values.
+function waExamplesHtml(vars, examples) {
+  if (!vars.length) return "";
+  return `<div class="wa-examples"><div class="wa-examples-title">Example values (Meta needs one for each variable)</div>${vars.map((n) => `
+    <label class="wa-example"><span>{{${n}}}</span><input data-wa-example="${n}" value="${escapeAttr((examples || {})[String(n)] || "")}" placeholder="${n === 1 ? "e.g. Ravi" : "Example value"}"/></label>`).join("")}</div>`;
+}
+// Load an existing template into the builder — to add another language version
+// (same name, new language) or to start a new template from it.
+function waLoadIntoBuilder(template) {
+  const spec = waComponentsToSpec(template.components);
+  const draft = waEmptyDraft();
+  const usedLanguages = (state.whatsapp?.templates || []).filter((t) => t.name === template.name).map((t) => t.language);
+  const nextLanguage = (WA_LANGUAGES.find(([code]) => !usedLanguages.includes(code)) || ["en_US"])[0];
+  Object.assign(draft, {
+    name: template.name, language: nextLanguage, category: String(template.category || "MARKETING").toUpperCase(),
+    headerType: spec.header ? spec.header.format : "NONE", headerText: spec.header?.text || "",
+    headerExample: spec.header?.headerExample || "", mediaUrl: spec.mediaUrl || "",
+    body: spec.bodyText, footer: spec.footerText
+  });
+  (spec.examples || []).forEach((value, index) => { draft.examples[String(index + 1)] = value; });
+  spec.buttons.slice(0, 3).forEach((button, index) => { draft.buttons[index] = button; });
+  state.waDraft = draft;
+  state.waCopyNote = `Copied “${template.name}”. Keep the name and choose another language to add a language version — or rename it to make a separate template.`;
+  state.waScrollToBuilder = true;
+}
+
 function whatsappView() {
   const node = el(`<div class="whatsapp-view"></div>`);
   if (!state.whatsapp) {
@@ -6481,7 +6654,7 @@ function whatsappView() {
   }
   const wa = state.whatsapp;
   const styles = `<style>
-    .whatsapp-view .wa-table{width:100%;border-collapse:collapse;margin-top:8px;font-size:14px}
+    .whatsapp-view .wa-table{width:100%;min-width:0;table-layout:auto;border-collapse:collapse;margin-top:8px;font-size:14px}
     .whatsapp-view .wa-table th,.whatsapp-view .wa-table td{text-align:left;padding:6px 8px;border-bottom:1px solid #eceff3}
     .whatsapp-view .account-block{max-width:100%;overflow-wrap:anywhere;margin-bottom:14px}
     .whatsapp-view .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
@@ -6493,12 +6666,88 @@ function whatsappView() {
     .whatsapp-view .wa-chip.warn{background:#fdecec;color:#b42318}
     .whatsapp-view .bad{color:#b42318}
     .whatsapp-view .wa-tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
-    .whatsapp-view .wa-tab{border:1px solid #d7dce5;background:#fff;border-radius:999px;padding:7px 16px;font-weight:600;cursor:pointer}
+    .whatsapp-view .wa-tab{border:1px solid #d7dce5;background:#fff;color:#1b2942;border-radius:999px;padding:7px 16px;font-weight:600;cursor:pointer;box-shadow:none}
+    .whatsapp-view .wa-tab:hover{border-color:#1a7f37}
     .whatsapp-view .wa-tab.active{background:#1a7f37;color:#fff;border-color:#1a7f37}
     .whatsapp-view .wa-var-row{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap}
     .whatsapp-view .wa-stat{display:inline-block;min-width:92px;padding:8px 10px;border:1px solid #eceff3;border-radius:10px;margin:4px 6px 4px 0}
     .whatsapp-view .wa-stat b{display:block;font-size:18px}
     .whatsapp-view .wa-btn-slot{border:1px dashed #d7dce5;border-radius:8px;padding:8px;margin-top:8px}
+    .whatsapp-view .wa-chip.pending{background:#fff4e5;color:#9a5b00}
+    .whatsapp-view .wa-mgmt-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+    .whatsapp-view .wa-mgmt-head h3{margin:0}
+    .whatsapp-view .wa-summary{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+    .whatsapp-view .wa-sum{flex:1 1 0;max-width:200px;min-width:90px;border:1px solid #e3e7ee;background:#fff;border-radius:12px;padding:8px 12px;text-align:left;cursor:pointer;font-size:13px;color:#55606c;box-shadow:none}
+    @media (max-width:640px){
+      .whatsapp-view .wa-tpl-table thead{display:none}
+      .whatsapp-view .wa-tpl-table,.whatsapp-view .wa-tpl-table tbody,.whatsapp-view .wa-tpl-table tr{display:block;width:100%}
+      .whatsapp-view .wa-tpl-table tr{border:1px solid #eceff3;border-radius:12px;padding:10px 12px;margin-bottom:10px;background:#fff}
+      .whatsapp-view .wa-tpl-table td{display:block;border:0;padding:2px 0}
+      .whatsapp-view .wa-tpl-table td:first-child{min-width:0;font-size:15px}
+      .whatsapp-view .wa-tpl-table td:nth-child(2),.whatsapp-view .wa-tpl-table td:nth-child(3){display:inline-block;color:#55606c;font-size:13px;margin-right:6px}
+      .whatsapp-view .wa-tpl-table td:nth-child(2)::after{content:" ·";margin-left:2px}
+      .whatsapp-view .wa-tpl-table td:nth-child(4){display:inline-block}
+      .whatsapp-view .wa-tpl-table .wa-row-actions{text-align:left;margin-top:8px}
+      .whatsapp-view .wa-tpl-table .wa-row-actions > div{justify-content:flex-start}
+    }
+    .whatsapp-view .wa-sum b{display:block;font-size:20px;color:#1b2942}
+    .whatsapp-view .wa-sum.active{border-color:#1a7f37;background:#f1faf3}
+    .whatsapp-view .wa-filters{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;margin-bottom:8px}
+    .whatsapp-view .wa-filters label{margin-top:0;min-width:140px;flex:1 1 140px}
+    .whatsapp-view .wa-filters input,.whatsapp-view .wa-filters select{width:100%;box-sizing:border-box}
+    .whatsapp-view .wa-table-wrap{overflow-x:auto}
+    .whatsapp-view .wa-table td{vertical-align:middle}
+    .whatsapp-view .wa-row-actions{text-align:right}
+    .whatsapp-view .wa-row-actions > div{display:inline-flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+    .whatsapp-view .wa-table td:first-child{min-width:150px}
+    .whatsapp-view .wa-danger{color:#b42318}
+    .whatsapp-view .wa-reason{font-size:12px;color:#b42318;margin-top:2px;text-transform:capitalize}
+    .whatsapp-view .wa-presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-top:10px}
+    .whatsapp-view .wa-preset{display:flex;flex-direction:column;gap:4px;align-items:flex-start;border:1px solid #e3e7ee;border-radius:12px;padding:12px;background:#fff;cursor:pointer;text-align:left;font-size:12.5px;color:#55606c;box-shadow:none;font-weight:400}
+    .whatsapp-view .wa-preset strong{color:#1b2942;font-size:14px}
+    .whatsapp-view .wa-preset:hover{border-color:#1a7f37;background:#f7fcf8}
+    .whatsapp-view .wa-note{background:#eef6ff;color:#0b4a8b;border-radius:10px;padding:8px 12px;font-size:13px;margin:10px 0 0}
+    .whatsapp-view .wa-builder{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;align-items:start;margin-top:8px}
+    @media (max-width:980px){.whatsapp-view .wa-builder{grid-template-columns:1fr}.whatsapp-view .wa-preview-col{position:static}}
+    .whatsapp-view .wa-form input,.whatsapp-view .wa-form select,.whatsapp-view .wa-form textarea{width:100%;box-sizing:border-box}
+    .whatsapp-view .wa-grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    @media (max-width:640px){.whatsapp-view .wa-grid2{grid-template-columns:1fr}}
+    .whatsapp-view .field-help{display:block;font-weight:400;font-size:12px;color:#6b7280;margin-top:4px}
+    .whatsapp-view .wa-file{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:10px}
+    .whatsapp-view .wa-file-pick{margin:0;display:inline-flex;position:relative}
+    .whatsapp-view .wa-file-pick input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+    .whatsapp-view .wa-file-pick span{display:inline-block;border:1px solid #1a7f37;color:#1a7f37;border-radius:10px;padding:9px 14px;font-weight:600;cursor:pointer;background:#f7fcf8}
+    .whatsapp-view .wa-file-pick input:focus-visible + span{outline:2px solid #1a7f37;outline-offset:2px}
+    .whatsapp-view .wa-file-info{font-size:13px;overflow-wrap:anywhere}
+    .whatsapp-view .wa-link-fallback{margin-top:8px;font-size:13px}
+    .whatsapp-view .wa-link-fallback summary{cursor:pointer;color:#55606c}
+    .whatsapp-view .wa-link-fallback input{margin-top:6px;width:100%;box-sizing:border-box}
+    .whatsapp-view .wa-body-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px}
+    .whatsapp-view .wa-body-tools .field-help{margin:0;flex:1 1 200px}
+    .whatsapp-view .wa-count{font-size:12px;color:#6b7280}
+    .whatsapp-view .wa-examples{border:1px solid #eceff3;border-radius:10px;padding:10px 12px;margin-top:10px;background:#fafbfc}
+    .whatsapp-view .wa-examples-title{font-size:12.5px;font-weight:600;color:#55606c}
+    .whatsapp-view .wa-example{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:13px}
+    .whatsapp-view .wa-example span{min-width:44px;font-family:monospace}
+    .whatsapp-view .wa-example input{flex:1}
+    .whatsapp-view .wa-sub{margin:16px 0 0;font-size:14px}
+    .whatsapp-view .wa-preview-col{position:sticky;top:12px}
+    .whatsapp-view .wa-preview-head{font-weight:700;font-size:12px;color:#55606c;margin-bottom:6px;text-transform:uppercase;letter-spacing:.05em}
+    .wa-pv{background:#efeae2;border-radius:14px;padding:16px 14px;min-height:180px;text-align:left}
+    .wa-pv-bubble{background:#fff;border-radius:0 10px 10px 10px;padding:6px 8px 4px;box-shadow:0 1px .5px rgba(11,20,26,.13)}
+    .wa-pv-media{display:block;width:100%;max-height:200px;object-fit:cover;border-radius:6px;margin-bottom:6px;background:#dfe5e7}
+    .wa-pv-ph{display:flex;align-items:center;justify-content:center;height:130px;color:#667781;font-size:13px;text-align:center;padding:0 10px;box-sizing:border-box}
+    .wa-pv-doc{display:flex;gap:10px;align-items:center;background:#f5f6f6;border-radius:6px;padding:10px;margin-bottom:6px;font-size:13px;color:#111b21;overflow-wrap:anywhere}
+    .wa-pv-docicon{background:#e5484d;color:#fff;font-size:10px;font-weight:700;border-radius:4px;padding:6px 5px;flex:none}
+    .wa-pv-htext{font-weight:700;margin-bottom:4px;font-size:14.5px;color:#111b21}
+    .wa-pv-body{font-size:14px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:#111b21}
+    .wa-pv-empty{color:#8696a0}
+    .wa-pv-var{background:#fff1c2;border-radius:3px;padding:0 2px}
+    .wa-pv-footer{color:#667781;font-size:12.5px;margin-top:4px}
+    .wa-pv-time{text-align:right;color:#667781;font-size:11px;margin-top:2px}
+    .wa-pv-buttons{margin-top:4px;display:grid;gap:4px}
+    .wa-pv-btn{background:#fff;border-radius:8px;text-align:center;color:#027eb5;font-size:14px;font-weight:500;padding:9px;box-shadow:0 1px .5px rgba(11,20,26,.13)}
+    .dialog.wa-preview-modal .dialog-content{min-width:min(340px,80vw)}
   </style>`;
 
   if (wa.config && !wa.config.configured) {
@@ -6524,32 +6773,114 @@ function whatsappView() {
 
   let tabHtml = "";
   if (tab === "templates") {
+    const draft = waDraft();
+    const filter = state.waTplFilter || { status: "", category: "", language: "", q: "" };
+    const isPending = (t) => !/^(APPROVED|REJECTED|DISABLED|PAUSED)$/i.test(String(t.status || ""));
+    const counts = { APPROVED: 0, PENDING: 0, REJECTED: 0 };
+    templates.forEach((t) => { const s = String(t.status || "").toUpperCase(); if (s === "APPROVED") counts.APPROVED += 1; else if (s === "REJECTED") counts.REJECTED += 1; else if (isPending(t)) counts.PENDING += 1; });
+    const languagesPresent = [...new Set(templates.map((t) => t.language).filter(Boolean))].sort();
+    const shown = templates.filter((t) =>
+      (!filter.status || (filter.status === "PENDING" ? isPending(t) : String(t.status || "").toUpperCase() === filter.status)) &&
+      (!filter.category || String(t.category || "").toUpperCase() === filter.category) &&
+      (!filter.language || t.language === filter.language) &&
+      (!filter.q || String(t.name || "").toLowerCase().includes(String(filter.q).toLowerCase())));
+    const filtersOn = Boolean(filter.status || filter.category || filter.language || filter.q);
+    const vars = waVarNumbers(draft.body);
+    const mediaRule = WA_MEDIA_RULES[draft.headerType];
+    const opt = (value, label, current) => `<option value="${escapeAttr(value)}" ${value === current ? "selected" : ""}>${escapeHtml(label)}</option>`;
+    const titleCase = (value) => { const s = String(value || "").toLowerCase(); return s.charAt(0).toUpperCase() + s.slice(1); };
     tabHtml = `
       <div class="account-block">
-        <div class="actions"><button type="button" class="secondary" id="waRefreshTemplates">Refresh from Meta</button></div>
-        ${templates.length ? `<table class="wa-table"><thead><tr><th>Name</th><th>Lang</th><th>Category</th><th>Status</th></tr></thead><tbody>${templates.map((t) => `<tr><td>${escapeHtml(t.name)}</td><td>${escapeHtml(t.language)}</td><td>${escapeHtml(t.category || "")}</td><td>${escapeHtml(t.status || "")}${t.rejected_reason ? ` <span class="muted">(${escapeHtml(t.rejected_reason)})</span>` : ""}</td></tr>`).join("")}</tbody></table>` : `<p class="muted">No templates yet. Create one below and wait for Meta approval before sending.</p>`}
+        <div class="wa-mgmt-head">
+          <h3>Your templates</h3>
+          <button type="button" class="secondary" id="waRefreshTemplates">Refresh from Meta</button>
+        </div>
+        <div class="wa-summary" role="group" aria-label="Filter by status">
+          <button type="button" class="wa-sum ${filter.status === "APPROVED" ? "active" : ""}" data-wa-status="APPROVED" aria-pressed="${filter.status === "APPROVED"}"><b>${counts.APPROVED}</b>Approved</button>
+          <button type="button" class="wa-sum ${filter.status === "PENDING" ? "active" : ""}" data-wa-status="PENDING" aria-pressed="${filter.status === "PENDING"}"><b>${counts.PENDING}</b>Pending review</button>
+          <button type="button" class="wa-sum ${filter.status === "REJECTED" ? "active" : ""}" data-wa-status="REJECTED" aria-pressed="${filter.status === "REJECTED"}"><b>${counts.REJECTED}</b>Rejected</button>
+        </div>
+        ${templates.length ? `
+        <div class="wa-filters">
+          <label>Search<input id="waTplSearch" type="search" placeholder="Template name" value="${escapeAttr(filter.q || "")}"/></label>
+          <label>Status<select id="waTplFStatus">${opt("", "All", filter.status)}${opt("APPROVED", "Approved", filter.status)}${opt("PENDING", "Pending review", filter.status)}${opt("REJECTED", "Rejected", filter.status)}</select></label>
+          <label>Category<select id="waTplFCategory">${opt("", "All", filter.category)}${opt("MARKETING", "Marketing", filter.category)}${opt("UTILITY", "Utility", filter.category)}${opt("AUTHENTICATION", "Authentication", filter.category)}</select></label>
+          <label>Language<select id="waTplFLang">${opt("", "All", filter.language)}${languagesPresent.map((code) => opt(code, waLanguageLabel(code), filter.language)).join("")}</select></label>
+          ${filtersOn ? `<button type="button" class="link-button" id="waTplClearFilters">Clear filters</button>` : ""}
+        </div>
+        ${shown.length ? `<div class="wa-table-wrap"><table class="wa-table wa-tpl-table"><thead><tr><th>Name</th><th>Language</th><th>Category</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>${shown.map((t) => `
+          <tr>
+            <td><strong>${escapeHtml(t.name)}</strong>${t.rejected_reason && /reject/i.test(t.status || "") ? `<div class="wa-reason">${escapeHtml(String(t.rejected_reason).replace(/_/g, " ").toLowerCase())}</div>` : ""}</td>
+            <td>${escapeHtml(waLanguageLabel(t.language))}</td>
+            <td>${escapeHtml(titleCase(t.category))}</td>
+            <td>${waStatusChip(t.status)}</td>
+            <td class="wa-row-actions"><div>
+              <button type="button" class="secondary slim" data-wa-preview="${escapeAttr(t.id)}">Preview</button>
+              <button type="button" class="secondary slim" data-wa-copy="${escapeAttr(t.id)}" title="Copy into the builder — e.g. to add another language">Copy</button>
+              <button type="button" class="secondary slim wa-danger" data-wa-delete="${escapeAttr(t.id)}">Delete</button>
+            </div></td>
+          </tr>`).join("")}</tbody></table></div>` : `<p class="muted">No templates match these filters.</p>`}
+        ` : `<p class="muted">No templates yet. Start from a ready-made one below, or build your own — Meta reviews each template before it can be sent.</p>`}
       </div>
       <div class="account-block">
-        <h3>Create a template</h3>
-        <label>Template name (lowercase, underscores)<input id="waTplName" placeholder="festive_offer"/></label>
-        <label>Language<input id="waTplLang" value="en_US"/></label>
-        <label>Category<select id="waTplCategory"><option value="MARKETING">Marketing</option><option value="UTILITY">Utility</option><option value="AUTHENTICATION">Authentication</option></select></label>
-        <label>Header<select id="waTplHeaderType"><option value="NONE">None</option><option value="TEXT">Text</option><option value="IMAGE">Image</option><option value="VIDEO">Video</option><option value="DOCUMENT">Document</option></select></label>
-        <label id="waTplHeaderTextWrap" style="display:none">Header text<input id="waTplHeaderText" placeholder="Festive offer"/></label>
-        <label id="waTplHeaderMediaWrap" style="display:none">Sample media URL (public)<input id="waTplHeaderMedia" placeholder="https://…/sample.jpg"/></label>
-        <label>Body text<textarea id="waTplBody" rows="3" placeholder="Hi {{1}}, our new collection is live!"></textarea></label>
-        <label>Example values for {{1}}, {{2}}… (comma separated)<input id="waTplExample" placeholder="Ravi, 20%"/></label>
-        <label>Footer (optional)<input id="waTplFooter" placeholder="Reply STOP to opt out"/></label>
-        <h3 style="margin-top:14px">Buttons (optional)</h3>
-        ${[0, 1, 2].map((i) => `
-          <div class="wa-btn-slot">
-            <label>Button ${i + 1} type<select class="waBtnType" data-i="${i}"><option value="">None</option><option value="QUICK_REPLY">Quick reply</option><option value="URL">URL</option><option value="PHONE_NUMBER">Call phone</option><option value="COPY_CODE">Copy code</option></select></label>
-            <label class="waBtnText" data-i="${i}" style="display:none">Button text<input class="waBtnTextInput" data-i="${i}"/></label>
-            <label class="waBtnUrl" data-i="${i}" style="display:none">URL<input class="waBtnUrlInput" data-i="${i}" placeholder="https://…"/></label>
-            <label class="waBtnPhone" data-i="${i}" style="display:none">Phone number<input class="waBtnPhoneInput" data-i="${i}" placeholder="+9190…"/></label>
-            <label class="waBtnCode" data-i="${i}" style="display:none">Example code<input class="waBtnCodeInput" data-i="${i}" placeholder="SAVE20"/></label>
-          </div>`).join("")}
-        <div class="actions"><button type="button" id="waSubmitTemplate">Submit for approval</button></div>
+        <h3>Start from a ready-made template</h3>
+        <p class="muted">Written for businesses following up after an exhibition. Pick one, edit it to suit you, and submit.</p>
+        <div class="wa-presets">${WA_PRESET_TEMPLATES.map((preset) => `<button type="button" class="wa-preset" data-wa-preset="${escapeAttr(preset.key)}"><strong>${escapeHtml(preset.title)}</strong><span>${preset.category === "UTILITY" ? "Utility" : "Marketing"}${["IMAGE", "VIDEO", "DOCUMENT"].includes(preset.headerType) ? ` · ${preset.headerType === "DOCUMENT" ? "PDF" : preset.headerType.toLowerCase()} header` : ""}</span></button>`).join("")}</div>
+      </div>
+      <div class="account-block" id="waBuilder">
+        <div class="wa-mgmt-head"><h3>Create a template</h3>${draft.name || draft.body ? `<button type="button" class="link-button" id="waTplReset">Start over</button>` : ""}</div>
+        ${state.waCopyNote ? `<p class="wa-note">${escapeHtml(state.waCopyNote)}</p>` : ""}
+        <div class="wa-builder">
+          <div class="wa-form">
+            <div class="wa-grid2">
+              <label>Template name<input id="waTplName" placeholder="festive_offer" autocomplete="off" value="${escapeAttr(draft.name)}"/><span class="field-help" id="waTplNameHelp">${draft.name ? `Saved as <code>${escapeHtml(waSanitizeName(draft.name) || "—")}</code>` : "Lowercase letters, numbers and underscores."}</span></label>
+              <label>Language<select id="waTplLang">${WA_LANGUAGES.map(([code, label]) => opt(code, label, draft.language)).join("")}</select><span class="field-help">Same name in another language adds a language version.</span></label>
+            </div>
+            <label>Category<select id="waTplCategory">${opt("MARKETING", "Marketing — offers, invites, follow-ups", draft.category)}${opt("UTILITY", "Utility — order or account updates", draft.category)}${opt("AUTHENTICATION", "Authentication — one-time codes", draft.category)}</select></label>
+            <label>Header<select id="waTplHeaderType">${opt("NONE", "None", draft.headerType)}${opt("TEXT", "Text", draft.headerType)}${opt("IMAGE", "Image", draft.headerType)}${opt("VIDEO", "Video", draft.headerType)}${opt("DOCUMENT", "Document (PDF)", draft.headerType)}</select></label>
+            <div id="waTplHeaderTextWrap" ${draft.headerType === "TEXT" ? "" : 'style="display:none"'}>
+              <label>Header text<input id="waTplHeaderText" maxlength="60" placeholder="Festive offer" value="${escapeAttr(draft.headerText)}"/></label>
+              <label id="waTplHeaderExampleWrap" ${waVarNumbers(draft.headerText).length ? "" : 'style="display:none"'}>Example for the header {{1}}<input id="waTplHeaderExample" value="${escapeAttr(draft.headerExample)}" placeholder="e.g. Diwali"/></label>
+            </div>
+            ${mediaRule ? `
+            <div id="waTplMediaWrap">
+              <div class="wa-file">
+                <label class="wa-file-pick">
+                  <input type="file" id="waTplFile" accept="${escapeAttr(mediaRule.accept.join(","))}" />
+                  <span>${draft.mediaDataUrl ? "Change file" : "Attach from device"}</span>
+                </label>
+                <span class="wa-file-info">${draft.mediaDataUrl ? `Attached: <strong>${escapeHtml(draft.mediaFileName)}</strong> <button type="button" class="link-button" id="waTplFileRemove">Remove</button>` : `<span class="muted">${escapeHtml(mediaRule.label)}</span>`}</span>
+              </div>
+              ${draft.mediaDataUrl ? "" : `<details class="wa-link-fallback" ${draft.mediaUrl ? "open" : ""}><summary>Or use a public link instead</summary>
+                <input id="waTplHeaderMedia" placeholder="https://…/sample.${draft.headerType === "DOCUMENT" ? "pdf" : draft.headerType === "VIDEO" ? "mp4" : "jpg"}" value="${escapeAttr(draft.mediaUrl)}"/>
+              </details>`}
+            </div>` : ""}
+            <label for="waTplBody">Message body</label>
+            <textarea id="waTplBody" rows="5" maxlength="1024" placeholder="Hi {{1}}, thank you for visiting our stall at {{2}}!">${escapeHtml(draft.body)}</textarea>
+            <div class="wa-body-tools">
+              <button type="button" class="secondary slim" id="waAddVar">+ Add variable</button>
+              <span class="field-help">Use *bold* and _italic_. Variables like {{1}} are filled per contact when you send.</span>
+              <span class="wa-count" id="waBodyCount">${draft.body.length}/1024</span>
+            </div>
+            <div id="waTplExamples">${waExamplesHtml(vars, draft.examples)}</div>
+            <label>Footer (optional)<input id="waTplFooter" maxlength="60" placeholder="Reply STOP to opt out" value="${escapeAttr(draft.footer)}"/></label>
+            <h4 class="wa-sub">Buttons (optional, up to 3)</h4>
+            ${[0, 1, 2].map((i) => { const b = draft.buttons[i] || {}; const t = b.type || ""; return `
+              <div class="wa-btn-slot">
+                <label>Button ${i + 1}<select class="waBtnType" data-i="${i}">${opt("", "None", t)}${opt("QUICK_REPLY", "Quick reply", t)}${opt("URL", "Open website", t)}${opt("PHONE_NUMBER", "Call phone", t)}${opt("COPY_CODE", "Copy offer code", t)}</select></label>
+                <label class="waBtnText" data-i="${i}" ${t && t !== "COPY_CODE" ? "" : 'style="display:none"'}>Button text<input class="waBtnTextInput" data-i="${i}" maxlength="25" value="${escapeAttr(b.text || "")}"/></label>
+                <label class="waBtnUrl" data-i="${i}" ${t === "URL" ? "" : 'style="display:none"'}>Website link<input class="waBtnUrlInput" data-i="${i}" placeholder="https://…" value="${escapeAttr(b.url || "")}"/></label>
+                <label class="waBtnPhone" data-i="${i}" ${t === "PHONE_NUMBER" ? "" : 'style="display:none"'}>Phone number<input class="waBtnPhoneInput" data-i="${i}" placeholder="+9190…" value="${escapeAttr(b.phone || "")}"/></label>
+                <label class="waBtnCode" data-i="${i}" ${t === "COPY_CODE" ? "" : 'style="display:none"'}>Example code<input class="waBtnCodeInput" data-i="${i}" maxlength="15" placeholder="SAVE20" value="${escapeAttr(b.code || "")}"/></label>
+              </div>`; }).join("")}
+            <div class="actions"><button type="button" id="waSubmitTemplate">Submit for approval</button></div>
+          </div>
+          <aside class="wa-preview-col" aria-label="Template preview">
+            <div class="wa-preview-head">Live preview</div>
+            <div id="waTplPreview">${waPreviewHtml(waDraftSpec(draft))}</div>
+            <p class="field-help">Example values stand in for the variables. Meta reviews the template exactly as written.</p>
+          </aside>
+        </div>
       </div>`;
   } else if (tab === "send") {
     const selectedCount = state.selectedContactIds.size;
@@ -6652,53 +6983,7 @@ function wireWhatsApp(node) {
 
   node.querySelector("#waRefreshAnalytics")?.addEventListener("click", () => loadWhatsAppOverview());
 
-  // Template builder: show/hide header + button fields.
-  const headerType = node.querySelector("#waTplHeaderType");
-  if (headerType) headerType.addEventListener("change", () => {
-    node.querySelector("#waTplHeaderTextWrap").style.display = headerType.value === "TEXT" ? "" : "none";
-    node.querySelector("#waTplHeaderMediaWrap").style.display = ["IMAGE", "VIDEO", "DOCUMENT"].includes(headerType.value) ? "" : "none";
-  });
-  node.querySelectorAll(".waBtnType").forEach((sel) => sel.addEventListener("change", () => {
-    const i = sel.dataset.i;
-    const t = sel.value;
-    node.querySelector(`.waBtnText[data-i="${i}"]`).style.display = t && t !== "COPY_CODE" ? "" : "none";
-    node.querySelector(`.waBtnUrl[data-i="${i}"]`).style.display = t === "URL" ? "" : "none";
-    node.querySelector(`.waBtnPhone[data-i="${i}"]`).style.display = t === "PHONE_NUMBER" ? "" : "none";
-    node.querySelector(`.waBtnCode[data-i="${i}"]`).style.display = t === "COPY_CODE" ? "" : "none";
-  }));
-
-  const submitTpl = node.querySelector("#waSubmitTemplate");
-  if (submitTpl) submitTpl.addEventListener("click", async () => {
-    const val = (sel) => (node.querySelector(sel)?.value || "").trim();
-    const name = val("#waTplName");
-    const bodyText = val("#waTplBody");
-    if (!name || !bodyText) { setMessage("Template name and body are required.", true); return; }
-    const hType = node.querySelector("#waTplHeaderType")?.value || "NONE";
-    let header = null;
-    if (hType === "TEXT" && val("#waTplHeaderText")) header = { format: "TEXT", text: val("#waTplHeaderText") };
-    else if (["IMAGE", "VIDEO", "DOCUMENT"].includes(hType) && val("#waTplHeaderMedia")) header = { format: hType, mediaUrl: val("#waTplHeaderMedia") };
-    const exampleRaw = val("#waTplExample");
-    const buttons = [];
-    node.querySelectorAll(".waBtnType").forEach((sel) => {
-      const i = sel.dataset.i;
-      const t = sel.value;
-      if (!t) return;
-      const text = (node.querySelector(`.waBtnTextInput[data-i="${i}"]`)?.value || "").trim();
-      if (t === "QUICK_REPLY" && text) buttons.push({ type: "QUICK_REPLY", text });
-      else if (t === "URL" && text) buttons.push({ type: "URL", text, url: (node.querySelector(`.waBtnUrlInput[data-i="${i}"]`)?.value || "").trim() });
-      else if (t === "PHONE_NUMBER" && text) buttons.push({ type: "PHONE_NUMBER", text, phoneNumber: (node.querySelector(`.waBtnPhoneInput[data-i="${i}"]`)?.value || "").trim() });
-      else if (t === "COPY_CODE") buttons.push({ type: "COPY_CODE", example: (node.querySelector(`.waBtnCodeInput[data-i="${i}"]`)?.value || "").trim() || "CODE" });
-    });
-    const body = {
-      name, language: val("#waTplLang") || "en_US", category: node.querySelector("#waTplCategory")?.value || "MARKETING",
-      bodyText, footerText: val("#waTplFooter") || undefined, header,
-      bodyExample: exampleRaw ? exampleRaw.split(",").map((v) => v.trim()).filter(Boolean) : null,
-      buttons
-    };
-    submitTpl.disabled = true;
-    try { await api("/api/whatsapp/templates", { method: "POST", body }); setMessage("Template submitted for approval."); state.campaignsTab = "templates"; await loadWhatsAppOverview(); }
-    catch (err) { setMessage(err.message, true); submitTpl.disabled = false; }
-  });
+  wireWaTemplates(node);
 
   // Send tab: variable mapping follows the chosen template.
   const picker = node.querySelector("#waSendTemplate");
@@ -6730,6 +7015,277 @@ function wireWhatsApp(node) {
       state.campaignsTab = "analytics";
       await loadWhatsAppOverview();
     } catch (err) { if (statusEl) statusEl.textContent = ""; setMessage(err.message, true); sendBtn.disabled = false; }
+  });
+}
+
+// Templates tab: management (filters, preview, copy, delete, presets) and the
+// builder. The draft lives in state.waDraft so a re-render (a filter change, a
+// flash message) never wipes what the user has typed or attached.
+function wireWaTemplates(node) {
+  const emptyFilter = { status: "", category: "", language: "", q: "" };
+  const setFilter = (patch) => { state.waTplFilter = { ...(state.waTplFilter || emptyFilter), ...patch }; render(); };
+  node.querySelectorAll("[data-wa-status]").forEach((btn) => btn.addEventListener("click", () => {
+    const current = (state.waTplFilter || emptyFilter).status;
+    setFilter({ status: current === btn.dataset.waStatus ? "" : btn.dataset.waStatus });
+  }));
+  node.querySelector("#waTplFStatus")?.addEventListener("change", (event) => setFilter({ status: event.target.value }));
+  node.querySelector("#waTplFCategory")?.addEventListener("change", (event) => setFilter({ category: event.target.value }));
+  node.querySelector("#waTplFLang")?.addEventListener("change", (event) => setFilter({ language: event.target.value }));
+  node.querySelector("#waTplClearFilters")?.addEventListener("click", () => { state.waTplFilter = null; render(); });
+  const search = node.querySelector("#waTplSearch");
+  if (search) {
+    let timer;
+    search.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { state.waFocusSearch = true; setFilter({ q: search.value }); }, 250);
+    });
+    if (state.waFocusSearch) {
+      state.waFocusSearch = false;
+      setTimeout(() => { const live = document.querySelector("#waTplSearch"); if (live) { live.focus(); live.setSelectionRange(live.value.length, live.value.length); } }, 0);
+    }
+  }
+
+  const findTemplate = (id) => (state.whatsapp?.templates || []).find((t) => String(t.id) === String(id));
+  node.querySelectorAll("[data-wa-preview]").forEach((btn) => btn.addEventListener("click", () => {
+    const template = findTemplate(btn.dataset.waPreview);
+    if (!template) return;
+    const spec = waComponentsToSpec(template.components);
+    state.modal = {
+      title: template.name, tone: "info", className: "wa-preview-modal", iconHtml: "&#9993;",
+      body: `${waLanguageLabel(template.language)} · ${String(template.category || "").toLowerCase()} · ${String(template.status || "").toLowerCase().replace(/_/g, " ")}`,
+      contentHtml: waPreviewHtml(spec),
+      actions: [
+        { label: "Close", className: "secondary" },
+        { label: "Copy into builder", className: "", onClick: () => waLoadIntoBuilder(template) }
+      ],
+      onRender: (modalNode) => waApplyPreviewMedia(modalNode, spec.mediaUrl)
+    };
+    render();
+  }));
+  node.querySelectorAll("[data-wa-copy]").forEach((btn) => btn.addEventListener("click", () => {
+    const template = findTemplate(btn.dataset.waCopy);
+    if (!template) return;
+    waLoadIntoBuilder(template);
+    render();
+  }));
+  node.querySelectorAll("[data-wa-delete]").forEach((btn) => btn.addEventListener("click", () => {
+    const template = findTemplate(btn.dataset.waDelete);
+    if (!template) return;
+    const oneLanguage = Boolean(template.template_id);
+    state.modal = {
+      title: `Delete “${template.name}”?`, tone: "danger",
+      body: oneLanguage
+        ? `This deletes the ${waLanguageLabel(template.language)} version from Meta. It can't be undone, and Meta blocks reusing a deleted template's name for about 30 days.`
+        : `This deletes every language version of “${template.name}” from Meta. It can't be undone, and Meta blocks reusing the name for about 30 days.`,
+      confirmText: "Delete template", confirmClass: "danger",
+      onConfirm: async () => {
+        try {
+          const query = new URLSearchParams({ name: template.name });
+          if (template.template_id) query.set("id", template.template_id);
+          await api(`/api/whatsapp/templates?${query.toString()}`, { method: "DELETE" });
+          setMessage(`Deleted “${template.name}” (${waLanguageLabel(template.language)}).`);
+          await loadWhatsAppOverview();
+        } catch (err) { setMessage(err.message, true); }
+      }
+    };
+    render();
+  }));
+  node.querySelectorAll("[data-wa-preset]").forEach((btn) => btn.addEventListener("click", () => {
+    const preset = WA_PRESET_TEMPLATES.find((item) => item.key === btn.dataset.waPreset);
+    if (!preset) return;
+    const draft = waEmptyDraft();
+    Object.assign(draft, { name: preset.name, category: preset.category, headerType: preset.headerType || "NONE",
+      headerText: preset.headerText || "", body: preset.body, footer: preset.footer || "" });
+    (preset.examples || []).forEach((value, index) => { draft.examples[String(index + 1)] = value; });
+    (preset.buttons || []).forEach((button, index) => { draft.buttons[index] = { type: button.type, text: button.text || "", url: button.url || "", phone: "", code: "" }; });
+    state.waDraft = draft;
+    const media = ["IMAGE", "VIDEO", "DOCUMENT"].includes(draft.headerType);
+    const needsLink = draft.buttons.some((button) => button.type === "URL" && !button.url);
+    state.waCopyNote = `“${preset.title}” loaded.${media ? ` Attach the ${draft.headerType === "DOCUMENT" ? "PDF" : draft.headerType.toLowerCase()} for the header.` : ""}${needsLink ? " Add your website link to the button." : ""} Adjust the wording to suit you, then submit.`;
+    state.waScrollToBuilder = true;
+    render();
+  }));
+
+  if (state.waScrollToBuilder) {
+    state.waScrollToBuilder = false;
+    setTimeout(() => document.querySelector("#waBuilder")?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+  }
+
+  const builder = node.querySelector("#waBuilder");
+  if (!builder) return;
+  const draft = waDraft();
+  const preview = builder.querySelector("#waTplPreview");
+  const refreshPreview = () => {
+    if (!preview) return;
+    preview.innerHTML = waPreviewHtml(waDraftSpec(draft));
+    waApplyPreviewMedia(preview, draft.mediaDataUrl || draft.mediaUrl);
+  };
+  waApplyPreviewMedia(preview, draft.mediaDataUrl || draft.mediaUrl);
+
+  const bind = (selector, key, after) => {
+    const input = builder.querySelector(selector);
+    if (!input) return;
+    const update = () => { draft[key] = input.value; if (after) after(input); refreshPreview(); };
+    input.addEventListener("input", update);
+    input.addEventListener("change", update);
+  };
+  bind("#waTplName", "name", (input) => {
+    const help = builder.querySelector("#waTplNameHelp");
+    if (help) help.innerHTML = input.value ? `Saved as <code>${escapeHtml(waSanitizeName(input.value) || "—")}</code>` : "Lowercase letters, numbers and underscores.";
+  });
+  bind("#waTplLang", "language");
+  bind("#waTplCategory", "category");
+  bind("#waTplHeaderText", "headerText", (input) => {
+    const wrap = builder.querySelector("#waTplHeaderExampleWrap");
+    if (wrap) wrap.style.display = waVarNumbers(input.value).length ? "" : "none";
+  });
+  bind("#waTplHeaderExample", "headerExample");
+  bind("#waTplHeaderMedia", "mediaUrl");
+  bind("#waTplFooter", "footer");
+
+  // Switching header type changes which fields show and what a valid file is,
+  // so an attachment of the old type is dropped rather than sent mismatched.
+  builder.querySelector("#waTplHeaderType")?.addEventListener("change", (event) => {
+    if (event.target.value !== draft.headerType) { draft.mediaDataUrl = ""; draft.mediaFileName = ""; draft.mediaUrl = ""; }
+    draft.headerType = event.target.value;
+    render();
+  });
+
+  const bodyInput = builder.querySelector("#waTplBody");
+  const examplesWrap = builder.querySelector("#waTplExamples");
+  let lastVarKey = waVarNumbers(draft.body).join(",");
+  const wireExampleInputs = () => {
+    examplesWrap?.querySelectorAll("[data-wa-example]").forEach((input) => input.addEventListener("input", () => {
+      draft.examples[input.dataset.waExample] = input.value;
+      refreshPreview();
+    }));
+  };
+  const syncBody = () => {
+    draft.body = bodyInput.value;
+    const count = builder.querySelector("#waBodyCount");
+    if (count) count.textContent = `${draft.body.length}/1024`;
+    const vars = waVarNumbers(draft.body);
+    const key = vars.join(",");
+    if (key !== lastVarKey && examplesWrap) { lastVarKey = key; examplesWrap.innerHTML = waExamplesHtml(vars, draft.examples); wireExampleInputs(); }
+    refreshPreview();
+  };
+  bodyInput?.addEventListener("input", syncBody);
+  wireExampleInputs();
+  builder.querySelector("#waAddVar")?.addEventListener("click", () => {
+    if (!bodyInput) return;
+    const next = (waVarNumbers(bodyInput.value).slice(-1)[0] || 0) + 1;
+    const token = `{{${next}}}`;
+    const start = bodyInput.selectionStart ?? bodyInput.value.length;
+    const end = bodyInput.selectionEnd ?? start;
+    bodyInput.value = bodyInput.value.slice(0, start) + token + bodyInput.value.slice(end);
+    bodyInput.focus();
+    bodyInput.setSelectionRange(start + token.length, start + token.length);
+    syncBody();
+  });
+
+  // Header file from the device: checked against Meta's type and size limits,
+  // then held as a data URL that the server uploads to Meta for the sample.
+  const fileInput = builder.querySelector("#waTplFile");
+  fileInput?.addEventListener("change", () => {
+    const file = fileInput.files && fileInput.files[0];
+    const rule = WA_MEDIA_RULES[draft.headerType];
+    if (!file || !rule) return;
+    if (!rule.accept.includes(file.type)) { fileInput.value = ""; setMessage(`That file type isn't supported for this header — choose a ${rule.label} file.`, true); return; }
+    if (file.size > rule.maxMb * 1024 * 1024) { fileInput.value = ""; setMessage(`That file is ${(file.size / 1048576).toFixed(1)} MB — Meta's limit for this header is ${rule.maxMb} MB.`, true); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      draft.mediaDataUrl = String(reader.result || "");
+      draft.mediaFileName = file.name;
+      draft.mediaUrl = "";
+      render();
+    };
+    reader.onerror = () => setMessage("Could not read that file. Try another one.", true);
+    reader.readAsDataURL(file);
+  });
+  builder.querySelector("#waTplFileRemove")?.addEventListener("click", () => { draft.mediaDataUrl = ""; draft.mediaFileName = ""; render(); });
+
+  builder.querySelectorAll(".waBtnType").forEach((select) => select.addEventListener("change", () => {
+    const i = Number(select.dataset.i);
+    const type = select.value;
+    draft.buttons[i] = { ...(draft.buttons[i] || {}), type };
+    builder.querySelector(`.waBtnText[data-i="${i}"]`).style.display = type && type !== "COPY_CODE" ? "" : "none";
+    builder.querySelector(`.waBtnUrl[data-i="${i}"]`).style.display = type === "URL" ? "" : "none";
+    builder.querySelector(`.waBtnPhone[data-i="${i}"]`).style.display = type === "PHONE_NUMBER" ? "" : "none";
+    builder.querySelector(`.waBtnCode[data-i="${i}"]`).style.display = type === "COPY_CODE" ? "" : "none";
+    refreshPreview();
+  }));
+  const bindButtonField = (selector, key) => builder.querySelectorAll(selector).forEach((input) => input.addEventListener("input", () => {
+    const i = Number(input.dataset.i);
+    draft.buttons[i] = { ...(draft.buttons[i] || {}), [key]: input.value };
+    refreshPreview();
+  }));
+  bindButtonField(".waBtnTextInput", "text");
+  bindButtonField(".waBtnUrlInput", "url");
+  bindButtonField(".waBtnPhoneInput", "phone");
+  bindButtonField(".waBtnCodeInput", "code");
+
+  builder.querySelector("#waTplReset")?.addEventListener("click", () => { state.waDraft = waEmptyDraft(); state.waCopyNote = ""; render(); });
+
+  const submit = builder.querySelector("#waSubmitTemplate");
+  submit?.addEventListener("click", async () => {
+    const name = waSanitizeName(draft.name);
+    const body = String(draft.body || "").trim();
+    const problems = [];
+    if (!name) problems.push("Give the template a name.");
+    if (!body) problems.push("Write the message body.");
+    if (body.length > 1024) problems.push("The message body is over 1024 characters.");
+    const vars = waVarNumbers(body);
+    if (vars.some((n, index) => n !== index + 1)) problems.push("Number the variables in order with no gaps: {{1}}, {{2}}, {{3}}…");
+    if (/^\{\{\s*\d+\s*\}\}/.test(body) || /\{\{\s*\d+\s*\}\}$/.test(body)) problems.push("Meta doesn't allow a variable at the very start or end of the message — add a few words around it.");
+    const missing = vars.filter((n) => !String(draft.examples[String(n)] || "").trim());
+    if (missing.length) problems.push(`Add an example value for ${missing.map((n) => `{{${n}}}`).join(", ")}.`);
+    const media = ["IMAGE", "VIDEO", "DOCUMENT"].includes(draft.headerType);
+    if (media && !draft.mediaDataUrl && !String(draft.mediaUrl || "").trim()) problems.push(`Attach the ${draft.headerType === "DOCUMENT" ? "PDF" : draft.headerType.toLowerCase()} for the header.`);
+    if (draft.headerType === "TEXT" && !String(draft.headerText || "").trim()) problems.push("Write the header text, or set the header to None.");
+    if (draft.headerType === "TEXT" && waVarNumbers(draft.headerText).length && !String(draft.headerExample || "").trim()) problems.push("Add an example for the header variable.");
+    const buttons = [];
+    draft.buttons.forEach((button, index) => {
+      if (!button || !button.type) return;
+      const text = String(button.text || "").trim();
+      if (button.type === "COPY_CODE") { buttons.push({ type: "COPY_CODE", example: String(button.code || "").trim() || "CODE" }); return; }
+      if (!text) { problems.push(`Button ${index + 1} needs text.`); return; }
+      if (button.type === "QUICK_REPLY") buttons.push({ type: "QUICK_REPLY", text });
+      else if (button.type === "URL") {
+        const url = String(button.url || "").trim();
+        if (!/^https?:\/\/[^\s]+\.[^\s]+/i.test(url)) problems.push(`Button ${index + 1} needs a full website link (https://…).`);
+        else buttons.push({ type: "URL", text, url });
+      } else if (button.type === "PHONE_NUMBER") {
+        const phone = String(button.phone || "").replace(/[\s-]/g, "");
+        if (!/^\+?\d{8,15}$/.test(phone)) problems.push(`Button ${index + 1} needs a phone number with country code.`);
+        else buttons.push({ type: "PHONE_NUMBER", text, phoneNumber: phone.startsWith("+") ? phone : `+${phone}` });
+      }
+    });
+    if (problems.length) { setMessage(problems.length === 1 ? problems[0] : `Please fix: ${problems.join(" • ")}`, true); return; }
+
+    const payload = {
+      name, language: draft.language || "en_US", category: draft.category || "MARKETING",
+      bodyText: body, footerText: String(draft.footer || "").trim() || undefined,
+      bodyExample: vars.map((n) => String(draft.examples[String(n)]).trim()),
+      header: draft.headerType === "TEXT"
+        ? { format: "TEXT", text: draft.headerText.trim(), ...(waVarNumbers(draft.headerText).length ? { example: draft.headerExample.trim() } : {}) }
+        : media ? { format: draft.headerType, mediaUrl: draft.mediaDataUrl || String(draft.mediaUrl).trim() } : null,
+      buttons
+    };
+    submit.disabled = true;
+    submit.textContent = media ? "Uploading & submitting…" : "Submitting…";
+    try {
+      await api("/api/whatsapp/templates", { method: "POST", body: payload });
+      state.waDraft = waEmptyDraft();
+      state.waCopyNote = "";
+      state.waTplFilter = { ...emptyFilter, status: "PENDING" };
+      setMessage(`Submitted “${name}” (${waLanguageLabel(payload.language)}) — it's now pending Meta review. You can send it once it shows Approved.`);
+      await loadWhatsAppOverview();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      setMessage(err.message, true);
+      submit.disabled = false;
+      submit.textContent = "Submit for approval";
+    }
   });
 }
 

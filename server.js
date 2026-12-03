@@ -6455,10 +6455,25 @@ async function whatsappSetOrgEnabled(organisationId, enabled) {
 async function whatsappUploadSample(sampleUrl, mediaFormat) {
   if (!META_APP_ID || !META_APP_SECRET) throw new Error("Meta app credentials are not configured.");
   const appToken = `${META_APP_ID}|${META_APP_SECRET}`;
-  const fileResp = await fetch(sampleUrl);
-  if (!fileResp.ok) throw new Error("Could not fetch the sample media URL.");
-  const buffer = Buffer.from(await fileResp.arrayBuffer());
-  const contentType = fileResp.headers.get("content-type") || (mediaFormat === "IMAGE" ? "image/jpeg" : mediaFormat === "VIDEO" ? "video/mp4" : "application/pdf");
+  const fallbackType = mediaFormat === "IMAGE" ? "image/jpeg" : mediaFormat === "VIDEO" ? "video/mp4" : "application/pdf";
+  let buffer;
+  let contentType;
+  // A file attached from the device arrives as a data: URL (base64). Decode it
+  // directly rather than fetch()-ing it, since fetch of a data: URL is not
+  // supported on every Node version. A plain http(s) URL still works as before.
+  const dataUrl = String(sampleUrl || "").match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+  if (dataUrl) {
+    contentType = (dataUrl[1] || fallbackType).trim();
+    buffer = dataUrl[2]
+      ? Buffer.from(dataUrl[3] || "", "base64")
+      : Buffer.from(decodeURIComponent(dataUrl[3] || ""), "utf8");
+    if (!buffer.length) throw new Error("The attached file was empty. Choose it again.");
+  } else {
+    const fileResp = await fetch(sampleUrl);
+    if (!fileResp.ok) throw new Error("Could not fetch the sample media URL.");
+    buffer = Buffer.from(await fileResp.arrayBuffer());
+    contentType = fileResp.headers.get("content-type") || fallbackType;
+  }
   const startQuery = new URLSearchParams({ file_name: "sample", file_length: String(buffer.length), file_type: contentType, access_token: appToken }).toString();
   const start = await graphApi(`${META_APP_ID}/uploads?${startQuery}`, { method: "POST" });
   const sessionId = start.id;
@@ -6726,7 +6741,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "wa-selfheal-2026-12-03",
+        build: "campaigns-templates-2026-12-03",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -7467,7 +7482,7 @@ async function handleApi(req, res, pathname) {
       let templates = [];
       let campaigns = [];
       if (account) {
-        templates = (await pgPool.query("select id,name,language,category,status,components,rejected_reason,updated_at from whatsapp_templates where account_id=$1 order by updated_at desc", [account.id])).rows;
+        templates = (await pgPool.query("select id,template_id,name,language,category,status,components,rejected_reason,updated_at from whatsapp_templates where account_id=$1 order by updated_at desc", [account.id])).rows;
         const campaignRows = (await pgPool.query("select id,name,template_name,status,total_recipients,sent_count,failed_count,created_at from whatsapp_campaigns where organisation_id=$1 order by created_at desc limit 20", [user.organisationId])).rows;
         const statsMap = await whatsappCampaignStatsBatch(user.organisationId, campaignRows.map((r) => r.id));
         campaigns = campaignRows.map((row) => ({ ...row, stats: statsMap[row.id] }));
@@ -7533,6 +7548,25 @@ async function handleApi(req, res, pathname) {
         if (!body.name || !body.bodyText) return error(res, 400, "Template name and body text are required.");
         try { const result = await whatsappCreateTemplate(account, body); await whatsappSyncTemplates(account); return send(res, 201, { ok: true, result }); }
         catch (err) { return error(res, 400, err.message); }
+      }
+      // Delete a template in Meta and mirror it locally. With Meta's template id
+      // (hsm_id) only that language variant goes; with the name alone Meta
+      // removes every language of that template.
+      if (pathname === "/api/whatsapp/templates" && req.method === "DELETE") {
+        const url = new URL(req.url, `http://${req.headers.host}`);
+        const name = String(url.searchParams.get("name") || "").trim();
+        const templateId = String(url.searchParams.get("id") || "").trim();
+        if (!name) return error(res, 400, "Template name is required.");
+        try {
+          await withWabaRepair(account, (resolved) => {
+            const query = new URLSearchParams({ name });
+            if (templateId) query.set("hsm_id", templateId);
+            return graphApi(`${resolved.waba_id}/message_templates?${query.toString()}`, { method: "DELETE", token: whatsappAccountToken(resolved) });
+          });
+          if (templateId) await pgPool.query("delete from whatsapp_templates where account_id=$1 and template_id=$2", [account.id, templateId]);
+          else await pgPool.query("delete from whatsapp_templates where account_id=$1 and name=$2", [account.id, name]);
+          return send(res, 200, { ok: true });
+        } catch (err) { return error(res, 400, err.message); }
       }
       if (pathname === "/api/whatsapp/send" && req.method === "POST") {
         const body = await readJson(req);

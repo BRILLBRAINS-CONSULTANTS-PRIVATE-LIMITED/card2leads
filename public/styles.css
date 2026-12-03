@@ -5543,9 +5543,13 @@ strong {
     display: none;
   }
 
+  /* One row however many tabs the workspace has: Campaigns adds a fifth for
+     WhatsApp-enabled accounts, which a fixed four-column grid wrapped onto a
+     second row on its own, covering the page. */
   .nav {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     gap: 4px;
   }
 
