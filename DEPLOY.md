@@ -95,7 +95,21 @@ In Google Cloud Console → your project → **Clients** (OAuth client), add:
 Set `RESEND_API_KEY` (or SendGrid) + `EMAIL_FROM`; verify the sender domain with the provider.
 
 ## 10. Backups & updates
-- Daily encrypted DB backup: `pg_dump card2leads | gzip > /backups/card2leads_$(date +%F).sql.gz` (cron), test a restore.
+- Nightly backup: `deploy/backup.sh` (database + `private_storage` + `data`, with retention). Install it as the app user:
+  ```bash
+  chmod +x ~/app/card2leads/deploy/backup.sh
+  ~/app/card2leads/deploy/backup.sh            # first run by hand; must end with "backup complete"
+  (crontab -l 2>/dev/null; echo "30 2 * * * $HOME/app/card2leads/deploy/backup.sh >> $HOME/backups/backup.log 2>&1") | crontab -
+  ```
+  Off-server copy: configure an rclone remote (an encrypted `crypt` remote on Cloudflare R2 or Backblaze B2) and set `BACKUP_REMOTE=<remote>:card2leads` in `.env`.
+- Restore drill (do this once, then every few months), into a scratch database, never the live one:
+  ```bash
+  createdb c2l_restore_test            # or: sudo -u postgres createdb -O card2leads c2l_restore_test
+  pg_restore --no-owner -d c2l_restore_test ~/backups/db/daily/db-YYYY-MM-DD.dump
+  psql -d c2l_restore_test -c "select count(*) from contacts;"
+  dropdb c2l_restore_test
+  ```
+  Full restore after a loss: stop the app (`pm2 stop card2leads`), `pg_restore --clean --if-exists --no-owner -d "$DATABASE_URL" <dump>`, untar the latest `files-*.tar.gz` into the app folder, `pm2 start card2leads`.
 - Update flow: `git pull` (or rsync) → `npm ci --omit=dev` → `pm2 restart card2leads`.
 
 ---
