@@ -852,6 +852,9 @@ async function ensureStorage() {
       });
       await pgPool.query(fs.readFileSync(path.join(ROOT, "db", "schema.sql"), "utf8"));
       dbCache = await loadPostgresDb();
+      // What Postgres holds right now; the startup repairs below are then saved
+      // as row changes against it.
+      committedRowSigs = rowSignatures(dbCache);
       const retentionChanged = applyCardImageRetention(dbCache);
       const exhibitionAssignmentsChanged = repairCollectionExhibitionAssignments(dbCache);
       const locationsChanged = normalizeContactLocations(dbCache);
@@ -874,6 +877,7 @@ async function ensureStorage() {
     await saveDb(dbCache);
   } else {
     dbCache = normalizeDb(JSON.parse(fs.readFileSync(DB_PATH, "utf8")));
+    committedRowSigs = rowSignatures(dbCache);
   }
   const retentionChanged = applyCardImageRetention(dbCache);
   const exhibitionAssignmentsChanged = repairCollectionExhibitionAssignments(dbCache);
@@ -886,22 +890,127 @@ async function ensureStorage() {
   console.log("Storage: local JSON fallback");
 }
 
-function readDb() {
-  return JSON.parse(JSON.stringify(dbCache));
+// Row-level saves.
+//
+// Every request works on its own copy from readDb() and hands it back to
+// saveDb(). Each saved copy used to replace the whole cache and rewrite every
+// table, so two requests that overlapped (a card scan waiting on the AI while
+// the user edits a contact) silently undid each other, and every save cost
+// more as the database grew.
+//
+// Now each copy remembers what every row looked like when it was read (its
+// "base"). On save we work out which rows THIS request added, changed or
+// deleted, apply only those to the latest cache, and write only the rows that
+// differ from what is already in Postgres. Rows other requests changed in the
+// meantime are kept. Two requests editing the SAME row still resolve
+// last-writer-wins for that row.
+//
+// Saves run one at a time, so a merge always starts from the latest state.
+const DB_TABLES = [
+  "organisations", "users", "sessions", "collections", "uploadBatches", "cards",
+  "contacts", "voiceNotes", "googleConnections", "sheetConfigurations", "syncRecords", "auditLogs"
+];
+// Tables loaded newest-first (and prepended to in code); rows another request
+// added while we worked go at the front of these, at the back of the others.
+const NEWEST_FIRST_TABLES = new Set([
+  "uploadBatches", "cards", "contacts", "voiceNotes", "googleConnections", "sheetConfigurations", "syncRecords", "auditLogs"
+]);
+const DB_BASE = Symbol("dbBase");
+let committedRowSigs = null;
+let saveQueue = Promise.resolve();
+
+function rowSignatures(db) {
+  const sigs = {};
+  for (const key of DB_TABLES) {
+    const map = new Map();
+    for (const row of db[key] || []) if (row && row.id) map.set(row.id, JSON.stringify(row));
+    sigs[key] = map;
+  }
+  return sigs;
 }
 
-async function saveDb(db) {
-  dbCache = normalizeDb(db);
+function readDb() {
+  const copy = JSON.parse(JSON.stringify(dbCache));
+  // Enumerable so a `{ ...db }` spread keeps it; JSON and Object.keys ignore symbols.
+  copy[DB_BASE] = committedRowSigs;
+  return copy;
+}
+
+function saveDb(db) {
+  const run = saveQueue.then(() => commitDb(db));
+  saveQueue = run.catch(() => {});
+  return run;
+}
+
+function mergeTable(key, mineRows, mineSigs, baseSigs, currentRows) {
+  const currentById = new Map(currentRows.map((row) => [row.id, row]));
+  const mineIds = new Set();
+  const merged = [];
+  for (const row of mineRows) {
+    mineIds.add(row.id);
+    const changedHere = !row.id || !baseSigs.has(row.id) || baseSigs.get(row.id) !== mineSigs.get(row.id);
+    if (changedHere) merged.push(row);
+    else if (currentById.has(row.id)) merged.push(currentById.get(row.id));
+    // else: untouched here and deleted by another request since we read it.
+  }
+  // Rows another request added after we read (in neither our base nor our copy).
+  // Rows we deleted are in our base, so they are not brought back.
+  const addedElsewhere = currentRows.filter((row) => !baseSigs.has(row.id) && !mineIds.has(row.id));
+  return NEWEST_FIRST_TABLES.has(key) ? [...addedElsewhere, ...merged] : [...merged, ...addedElsewhere];
+}
+
+async function commitDb(db) {
+  if (!committedRowSigs) committedRowSigs = rowSignatures(normalizeDb({}));
+  const base = db[DB_BASE];
+  const mine = normalizeDb(db);
+  const mineSigs = rowSignatures(mine);
+  let next;
+  if (base) {
+    const current = normalizeDb(dbCache || {});
+    next = {};
+    for (const key of DB_TABLES) next[key] = mergeTable(key, mine[key], mineSigs[key], base[key], current[key]);
+    next = normalizeDb(next);
+  } else {
+    // A db object that did not come from readDb() (startup repairs, maintenance
+    // scripts working on getDb()) is taken as the complete new state.
+    next = normalizeDb(mine);
+  }
   // Keep every contact's Business Code current on the way to disk, so the code
   // is right no matter which path saved the contact (manual add, card save,
   // bulk edit, spreadsheet upload) without a hook at each one.
-  syncBusinessCodes(dbCache);
-  validateTenantIntegrity(dbCache);
+  syncBusinessCodes(next);
+  validateTenantIntegrity(next);
+  const nextSigs = rowSignatures(next);
   if (pgPool) {
-    await persistPostgresDb(dbCache);
-    return;
+    const { changes, deletions, count } = rowChanges(next, nextSigs, committedRowSigs);
+    if (count) await persistPostgresDb(changes, deletions);
+  } else {
+    fs.writeFileSync(DB_PATH, JSON.stringify(next, null, 2));
   }
-  fs.writeFileSync(DB_PATH, JSON.stringify(dbCache, null, 2));
+  dbCache = next;
+  committedRowSigs = nextSigs;
+  // The caller's copy now counts as in sync: if it is saved again, only what
+  // changes after this point is treated as its own edit.
+  db[DB_BASE] = mineSigs;
+}
+
+function rowChanges(next, nextSigs, previousSigs) {
+  const changes = normalizeDb({});
+  const deletions = new Map();
+  let count = 0;
+  for (const key of DB_TABLES) {
+    const previous = previousSigs[key];
+    const current = nextSigs[key];
+    changes[key] = next[key].filter((row) => !row.id || previous.get(row.id) !== current.get(row.id));
+    count += changes[key].length;
+    // Audit logs are append-only, and only the newest 500 are held in memory:
+    // never delete one because it is missing from the cache.
+    if (key === "auditLogs") continue;
+    const gone = [...previous.keys()].filter((rowId) => !current.has(rowId));
+    if (gone.length) deletions.set(key, gone);
+    count += gone.length;
+  }
+  return { changes, deletions, count };
 }
 
 function validateTenantIntegrity(db) {
@@ -1025,28 +1134,56 @@ async function loadPostgresDb() {
   });
 }
 
-async function persistPostgresDb(db) {
+const PG_TABLE_FOR = {
+  organisations: "organisations",
+  users: "users",
+  sessions: "sessions",
+  collections: "collections",
+  uploadBatches: "upload_batches",
+  cards: "card_files",
+  contacts: "contacts",
+  voiceNotes: "voice_notes",
+  googleConnections: "google_connections",
+  sheetConfigurations: "sheet_configurations",
+  syncRecords: "sync_records",
+  auditLogs: "audit_logs"
+};
+// Children before parents, so a delete never trips a foreign key.
+const PG_DELETE_ORDER = [
+  "syncRecords", "voiceNotes", "contacts", "cards", "uploadBatches", "sheetConfigurations",
+  "googleConnections", "collections", "sessions", "users", "organisations"
+];
+
+// Turns one of the row inserts below into an insert-or-update on id, using
+// the statement's own column list, so the column lists stay written once.
+const UPSERT_SQL_CACHE = new Map();
+function upsertSql(sql) {
+  let out = UPSERT_SQL_CACHE.get(sql);
+  if (out) return out;
+  const match = /insert into\s+(\w+)\s*\(([^)]*)\)/i.exec(sql);
+  if (!match) throw new Error("upsertSql: not an insert statement");
+  const columns = match[2].split(",").map((col) => col.trim()).filter((col) => col && col !== "id");
+  out = match[1] === "audit_logs"
+    ? `${sql.trimEnd()} on conflict (id) do nothing`
+    : `${sql.trimEnd()} on conflict (id) do update set ${columns.map((col) => `${col} = excluded.${col}`).join(", ")}`;
+  UPSERT_SQL_CACHE.set(sql, out);
+  return out;
+}
+
+// Writes only the given rows (db-shaped: each table holds just the rows that
+// were added or changed) and deletes the given ids, in one transaction.
+async function persistPostgresDb(db, deletions = new Map()) {
   const client = await pgPool.connect();
+  const upsert = (sql, params) => client.query(upsertSql(sql), params);
   try {
     await client.query("begin");
-    await client.query("delete from contact_emails");
-    await client.query("delete from contact_phones");
-    await client.query("delete from sync_records");
-    await client.query("delete from export_jobs");
-    await client.query("delete from audit_logs");
-    await client.query("delete from voice_notes");
-    await client.query("delete from contacts");
-    await client.query("delete from card_files");
-    await client.query("delete from upload_batches");
-    await client.query("delete from sheet_configurations");
-    await client.query("delete from google_connections");
-    await client.query("delete from collections");
-    await client.query("delete from sessions");
-    await client.query("delete from users");
-    await client.query("delete from organisations");
+    for (const key of PG_DELETE_ORDER) {
+      const ids = deletions.get(key);
+      if (ids && ids.length) await client.query(`delete from ${PG_TABLE_FOR[key]} where id = any($1::text[])`, [ids]);
+    }
 
     for (const organisation of db.organisations) {
-      await client.query(
+      await upsert(
         `insert into organisations (id, name, plan, retention_policy, status, created_at, updated_at, data)
          values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,
         [
@@ -1063,7 +1200,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const user of db.users) {
-      await client.query(
+      await upsert(
         `insert into users (id, organisation_id, name, email, password_hash, email_verified, status, created_at, updated_at, data)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
         [
@@ -1082,7 +1219,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const session of db.sessions) {
-      await client.query(
+      await upsert(
         `insert into sessions (id, user_id, created_at, expires_at, data)
          values ($1,$2,$3,$4,$5::jsonb)`,
         [session.id, session.userId, session.createdAt || now(), session.expiresAt, jsonData(session)]
@@ -1090,7 +1227,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const collection of db.collections) {
-      await client.query(
+      await upsert(
         `insert into collections (
           id, organisation_id, name, exhibition_name, exhibition_date, destination_type, destination_name,
           spreadsheet_id, worksheet_id, saved_contact_count, next_sheet_row, status, created_at, updated_at, data
@@ -1116,7 +1253,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const batch of db.uploadBatches) {
-      await client.query(
+      await upsert(
         `insert into upload_batches (
           id, organisation_id, collection_id, uploaded_by, total_files, completed_files, failed_files,
           review_required_count, duplicate_count, status, created_at, data
@@ -1139,7 +1276,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const card of db.cards) {
-      await client.query(
+      await upsert(
         `insert into card_files (
           id, organisation_id, collection_id, batch_id, original_file_name, storage_path, processed_storage_path,
           checksum, file_type, file_size, status, extraction, duplicate_image_of, created_at, updated_at, deleted_at, data
@@ -1167,7 +1304,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const contact of db.contacts) {
-      await client.query(
+      await upsert(
         `insert into contacts (
           id, organisation_id, owner_id, collection_id, source_card_id, name, mobile_number, normalized_mobile_number,
           company_name, designation, department, secondary_mobile_number, office_number, email_address, secondary_email,
@@ -1232,6 +1369,9 @@ async function persistPostgresDb(db) {
         ]
       );
 
+      // The phone/email side tables are rebuilt for each contact that changed.
+      await client.query("delete from contact_phones where contact_id = $1", [contact.id]);
+      await client.query("delete from contact_emails where contact_id = $1", [contact.id]);
       await client.query(
         `insert into contact_phones (id, contact_id, phone_number, raw_number, normalized_number, type, is_primary, confidence)
          values ($1,$2,$3,$4,$5,$6,$7,$8)`,
@@ -1273,7 +1413,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const note of db.voiceNotes) {
-      await client.query(
+      await upsert(
         `insert into voice_notes (
           id, organisation_id, created_by, target_type, target_ids, card_id, contact_id, batch_id,
           audio_path, audio_mime_type, audio_size, transcript, language, interest, special_requirement,
@@ -1311,7 +1451,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const connection of db.googleConnections) {
-      await client.query(
+      await upsert(
         `insert into google_connections (
           id, organisation_id, connected_by, google_email, encrypted_token, encrypted_refresh_token,
           token_expiry, scopes, status, created_at, updated_at, data
@@ -1334,7 +1474,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const sheetConfiguration of db.sheetConfigurations) {
-      await client.query(
+      await upsert(
         `insert into sheet_configurations (
           id, connection_id, organisation_id, spreadsheet_id, worksheet_id, field_mapping,
           sync_mode, status, created_at, updated_at, data
@@ -1356,7 +1496,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const syncRecord of db.syncRecords) {
-      await client.query(
+      await upsert(
         `insert into sync_records (
           id, contact_id, sheet_configuration_id, collection_id, row_reference, sync_status, error,
           retry_attempts, last_synced_at, created_at, updated_at, data
@@ -1379,7 +1519,7 @@ async function persistPostgresDb(db) {
     }
 
     for (const auditLog of db.auditLogs) {
-      await client.query(
+      await upsert(
         `insert into audit_logs (id, organisation_id, user_id, action, entity_type, entity_id, metadata, created_at)
          values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`,
         [
@@ -5182,13 +5322,14 @@ async function expireOneTimeSubscriptionHistory(asOf = new Date()) {
 // weeks nothing expired until the next deploy - storage grew unbounded and the
 // retention we state was enforced by accident rather than on a schedule.
 //
-// It works on the live cache rather than a readDb() clone because the sweep is
-// entirely synchronous: nothing can interleave with it, and a clone would have
-// to be written back over whatever requests changed meanwhile.
+// It works on a readDb() copy like any request: saves merge row by row, so
+// the purged cards are written without overwriting what requests changed
+// meanwhile.
 async function purgeExpiredCardStorage() {
-  const changed = applyCardImageRetention(dbCache);
+  const db = readDb();
+  const changed = applyCardImageRetention(db);
   if (changed) {
-    await saveDb(dbCache);
+    await saveDb(db);
     console.log("[maintenance] purged expired card images and voice audio");
   }
   return changed;
@@ -6871,7 +7012,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "account-password-admin-2026-12-03",
+        build: "row-level-saves-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
