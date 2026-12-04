@@ -270,10 +270,14 @@ const EXPORT_COLUMNS = [
   "Country Code",
   "Phone Country",
   "WhatsApp Number",
+  "Secondary Name",
   "Secondary Mobile Number",
+  "Tertiary Name",
+  "Tertiary Mobile Number",
   "Company Name",
   "Company Name (Original Script)",
   "Designation",
+  "Designation (Original Script)",
   "Office Number",
   "Email Address",
   "Secondary Email",
@@ -282,11 +286,14 @@ const EXPORT_COLUMNS = [
   "Address (Original Script)",
   "Additional Addresses",
   "City",
+  "City (Original Script)",
   "State",
+  "State (Original Script)",
   "State Code",
   "Postal Code",
   "Country",
   "Card Language",
+  "Card Script",
   "Salutation",
   "Industry",
   "Business Type",
@@ -305,6 +312,11 @@ const EXPORT_COLUMNS = [
   "Grade",
   "Authorized",
   "Prospect",
+  "Interest",
+  "Budget",
+  "Follow-up Date",
+  "Special Requirement",
+  "Assigned To",
   "Remarks",
   "Voice Note",
   "Tags",
@@ -7066,7 +7078,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "dictation-whatsapp-signup-2026-12-04",
+        build: "export-all-fields-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -10684,10 +10696,14 @@ function exportRow(contact, extraPeopleCount = 0) {
     contact.phoneCountryCode || phone.code,
     contact.phoneCountry || phone.name,
     contact.whatsappNumber || whatsappDigits(contact.mobileNumber, contact.country),
+    contact.secondaryName,
     contact.secondaryMobileNumber,
+    contact.tertiaryName,
+    contact.tertiaryMobileNumber,
     contact.companyName,
     contact.companyNameNative,
     contact.designation,
+    contact.designationNative,
     contact.officeNumber,
     contact.emailAddress,
     contact.secondaryEmail,
@@ -10700,11 +10716,14 @@ function exportRow(contact, extraPeopleCount = 0) {
       .filter(Boolean)
       .join(" | "),
     contact.city,
+    contact.cityNative,
     contact.state,
+    contact.stateNative,
     stateCode,
     contact.postalCode,
     contact.country,
     contact.cardLanguage,
+    contact.cardScript,
     contact.salutation,
     contact.industry,
     // Semicolons, because a comma inside a CSV cell is noise a reader has to
@@ -10725,6 +10744,13 @@ function exportRow(contact, extraPeopleCount = 0) {
     contact.grade,
     contact.authorized,
     contact.prospect,
+    contact.interest,
+    contact.budget,
+    // Stored as YYYY-MM-DD already; taken as-is rather than through dateOnly(),
+    // which throws on a malformed value and would fail the whole download.
+    String(contact.followUpDate || "").slice(0, 10),
+    contact.specialRequirement,
+    contact.assignedToName,
     exportRemarks(contact),
     exportVoiceNote(contact),
     contact.tags,
@@ -11519,7 +11545,9 @@ async function rewriteGoogleContacts(accessToken, collection, contacts) {
   });
   await googleApi(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${collection.spreadsheetId}/values/Contacts!A1:${lastColumn}${contacts.length + 1}?valueInputOption=USER_ENTERED`, {
     method: "PUT",
-    body: JSON.stringify({ values: [EXPORT_COLUMNS, ...contacts.map(exportRow)] })
+    // Not contacts.map(exportRow): map passes the index as exportRow's second
+    // argument (extraPeopleCount), which pushed row N 2×N cells to the right.
+    body: JSON.stringify({ values: [EXPORT_COLUMNS, ...contacts.map((contact) => exportRow(contact))] })
   });
 }
 
@@ -11785,6 +11813,11 @@ function buildVcf(contacts) {
     ];
     if (contact.mobileNumber) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.mobileNumber)}`);
     if (contact.secondaryMobileNumber) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.secondaryMobileNumber)}`);
+    if (contact.tertiaryMobileNumber) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.tertiaryMobileNumber)}`);
+    // A WhatsApp number is usually the mobile again; only a different one is
+    // worth a second phone line.
+    const digitsOf = (value) => String(value || "").replace(/\D/g, "").slice(-10);
+    if (contact.whatsappNumber && digitsOf(contact.whatsappNumber) !== digitsOf(contact.mobileNumber)) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.whatsappNumber)}`);
     if (contact.officeNumber) lines.push(`TEL;TYPE=WORK:${vCardEscape(contact.officeNumber)}`);
     if (contact.emailAddress) lines.push(`EMAIL;TYPE=INTERNET,WORK:${vCardEscape(contact.emailAddress)}`);
     if (contact.secondaryEmail) lines.push(`EMAIL;TYPE=INTERNET:${vCardEscape(contact.secondaryEmail)}`);
@@ -11810,7 +11843,17 @@ function buildVcf(contacts) {
       contact.name ? `Contact: ${contact.name}` : "",
       contact.nameNative ? `Name (original): ${contact.nameNative}` : "",
       contact.companyNameNative ? `Company (original): ${contact.companyNameNative}` : "",
+      contact.designationNative ? `Designation (original): ${contact.designationNative}` : "",
+      contact.addressNative ? `Address (original): ${contact.addressNative}` : "",
+      contact.cityNative ? `City (original): ${contact.cityNative}` : "",
+      contact.stateNative ? `State (original): ${contact.stateNative}` : "",
+      contact.secondaryName || contact.secondaryMobileNumber
+        ? `Secondary contact: ${[contact.secondaryName, contact.secondaryMobileNumber].filter(Boolean).join(" ")}` : "",
+      contact.tertiaryName || contact.tertiaryMobileNumber
+        ? `Tertiary contact: ${[contact.tertiaryName, contact.tertiaryMobileNumber].filter(Boolean).join(" ")}` : "",
+      contact.whatsappNumber ? `WhatsApp: ${contact.whatsappNumber}` : "",
       contact.cardLanguage ? `Card language: ${contact.cardLanguage}` : "",
+      contact.cardScript ? `Card script: ${contact.cardScript}` : "",
       contact.salutation ? `Salutation: ${contact.salutation}` : "",
       contact.industry ? `Industry: ${contact.industry}` : "",
       businessTypes.length ? `Business type: ${businessTypes.join(", ")}` : "",
@@ -11827,6 +11870,12 @@ function buildVcf(contacts) {
       contact.grade ? `Grade: ${contact.grade}` : "",
       contact.authorized ? `Authorized: ${contact.authorized}` : "",
       contact.prospect ? `Prospect: ${contact.prospect}` : "",
+      contact.interest ? `Interest: ${contact.interest}` : "",
+      contact.budget ? `Budget: ${contact.budget}` : "",
+      contact.followUpDate ? `Follow-up date: ${String(contact.followUpDate).slice(0, 10)}` : "",
+      contact.specialRequirement ? `Special requirement: ${contact.specialRequirement}` : "",
+      contact.assignedToName ? `Assigned to: ${contact.assignedToName}` : "",
+      contact.tags ? `Tags: ${Array.isArray(contact.tags) ? contact.tags.join(", ") : contact.tags}` : "",
       exportRemarks(contact),
       exhibitionLabel ? `Exhibition: ${exhibitionLabel}` : ""
     ].filter(Boolean);

@@ -921,6 +921,42 @@ test("every column the bulk update reads exists in the ordinary export", () => {
   }
 });
 
+// Everything the contact screen shows has to reach Excel, CSV and Google Sheets
+// (all three are built from exportRow), each value under its own heading.
+test("the export carries every contact-detail field under the right heading", () => {
+  const contact = {
+    id: "con_x", name: "Riya Shah", mobileNumber: "+919876543210",
+    secondaryName: "Amit", secondaryMobileNumber: "+919800000001",
+    tertiaryName: "Neha", tertiaryMobileNumber: "+919800000002",
+    designationNative: "प्रबंधक", cityNative: "मुंबई", stateNative: "महाराष्ट्र", cardScript: "Devanagari",
+    interest: "Bridal sets", budget: "5 lakh", followUpDate: "2026-12-20", specialRequirement: "Needs catalogue",
+    assignedToName: "Kavita", notes: "Met at stand", voiceTranscript: "Call next week", voiceLanguage: "en"
+  };
+  const row = bulkExportRow(contact, 0);
+  const cell = (name) => row[BULK_EXPORT_COLUMNS.indexOf(name)];
+  assert.equal(cell("Secondary Name"), "Amit");
+  assert.equal(cell("Tertiary Name"), "Neha");
+  assert.equal(cell("Tertiary Mobile Number"), "'+919800000002");
+  assert.equal(cell("Designation (Original Script)"), "प्रबंधक");
+  assert.equal(cell("City (Original Script)"), "मुंबई");
+  assert.equal(cell("State (Original Script)"), "महाराष्ट्र");
+  assert.equal(cell("Card Script"), "Devanagari");
+  assert.equal(cell("Interest"), "Bridal sets");
+  assert.equal(cell("Budget"), "5 lakh");
+  assert.equal(cell("Follow-up Date"), "2026-12-20");
+  assert.equal(cell("Special Requirement"), "Needs catalogue");
+  assert.equal(cell("Assigned To"), "Kavita");
+  assert.equal(cell("Voice Note"), "[en] Call next week");
+  // A malformed stored date must not fail the whole download.
+  assert.doesNotThrow(() => bulkExportRow({ ...contact, followUpDate: "soon" }, 0));
+
+  const vcf = buildVcf([contact]).toString("utf8");
+  assert.match(vcf, /TEL;TYPE=CELL:\+919800000002/);
+  for (const text of ["Interest: Bridal sets", "Budget: 5 lakh", "Follow-up date: 2026-12-20", "Special requirement: Needs catalogue", "Assigned to: Kavita", "Card script: Devanagari"]) {
+    assert.ok(vcf.includes(text), `the VCF note is missing "${text}"`);
+  }
+});
+
 test("an edited copy of the ordinary export updates the right contacts", () => {
   const contacts = [
     { id: "con_1", organisationId: "org", name: "Kamlesh Patel", mobileNumber: "+919825011111", normalizedMobileNumber: "+919825011111", companyName: "Dishaa", salutation: "Mr.", industry: "", businessType: [], customerStatus: "", customerRating: "", leadSource: "", businessSpecialisation: "" },
