@@ -4670,7 +4670,12 @@ function googleAudioEncoding(mimeType) {
 async function transcribeAudio(buffer, mimeType, language) {
   const lang = resolveSttLanguage(language);
   const failures = [];
-  if ((VOICE_STT_PROVIDER === "google" || VOICE_STT_PROVIDER === "auto") && googleSttConfigured()) {
+  // Google STT v1 has no AAC decoder, and the phone app records .m4a (AAC), so
+  // in "auto" mode trying Google first only cost a failed round trip before
+  // every mobile voice note reached OpenAI. Go straight to OpenAI for those.
+  const googleCanDecode = !/mp4|m4a|aac/i.test(String(mimeType || ""));
+  const skipGoogle = VOICE_STT_PROVIDER === "auto" && !googleCanDecode && process.env.OPENAI_API_KEY;
+  if (!skipGoogle && (VOICE_STT_PROVIDER === "google" || VOICE_STT_PROVIDER === "auto") && googleSttConfigured()) {
     try {
       return await transcribeWithGoogleStt(buffer, mimeType, lang.bcp47);
     } catch (err) {
@@ -7012,7 +7017,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "row-level-saves-2026-12-04",
+        build: "row-level-saves-voice-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
