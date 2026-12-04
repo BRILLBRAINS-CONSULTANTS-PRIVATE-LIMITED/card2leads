@@ -41,9 +41,21 @@ const GOOGLE_STT_LANGUAGE_CODE = process.env.GOOGLE_STT_LANGUAGE_CODE || "hi-IN"
 // language; the OpenAI fallback was not. Default to the same language Google is
 // configured for, so both providers agree.
 const VOICE_STT_LANGUAGE = String(process.env.VOICE_STT_LANGUAGE || GOOGLE_STT_LANGUAGE_CODE.split("-")[0] || "hi").toLowerCase();
-// Biases decoding towards the words these notes actually contain.
-const VOICE_STT_PROMPT = process.env.VOICE_STT_PROMPT
-  || "Sales follow-up note from a jewellery exhibition, spoken in Hindi, English or Hinglish. Mentions interest, budget, quantity and follow-up dates.";
+// Optional decoding hint. Off by default: the old default ("Sales follow-up
+// note from a jewellery exhibition...") made the model invent a whole
+// jewellery follow-up message whenever a recording had no speech in it (for
+// example when a phone or WhatsApp call was holding the microphone), and
+// that invented text was shown to clients in every trade as their transcript.
+const VOICE_STT_PROMPT = String(process.env.VOICE_STT_PROMPT || "").trim();
+
+// Nobody speaks more than ~4 words a second. A transcript far longer than the
+// recording could hold was made up by the model, not heard.
+function transcriptTooLongForRecording(transcript, durationMs) {
+  const seconds = Number(durationMs) / 1000;
+  if (!Number.isFinite(seconds) || seconds <= 0) return false;
+  const words = String(transcript || "").trim().split(/\s+/).filter(Boolean).length;
+  return words > seconds * 4 + 8;
+}
 
 // Languages the user can choose for a voice note. Google STT wants a BCP-47 code
 // (hi-IN); OpenAI wants the 2-letter ISO (hi). Unknown input falls back to the
@@ -4731,7 +4743,7 @@ async function transcribeWithOpenAI(buffer, mimeType, language = VOICE_STT_LANGU
   // Without these the model free-detects and lands on Chinese for accented
   // Hindi (see VOICE_STT_LANGUAGE).
   form.append("language", language);
-  form.append("prompt", VOICE_STT_PROMPT);
+  if (VOICE_STT_PROMPT) form.append("prompt", VOICE_STT_PROMPT);
   const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
     method: "POST",
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
@@ -7017,7 +7029,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "row-level-saves-voice-2026-12-04",
+        build: "voice-no-invented-text-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -8868,6 +8880,9 @@ async function handleApi(req, res, pathname) {
       fs.writeFileSync(audioPath, parsed.buffer);
       const transcription = await transcribeAudio(parsed.buffer, parsed.mimeType, body.language);
       if (!String(transcription.transcript || "").trim()) return error(res, 400, "No speech was detected in that recording. Please record again and speak clearly.");
+      if (transcriptTooLongForRecording(transcription.transcript, body.durationMs)) {
+        return error(res, 400, "We couldn't hear speech in that recording. If you're on a phone or WhatsApp call, end it first (calls block the microphone), then record again.");
+      }
       const structured = await structureVoiceTranscript(transcription.transcript);
       const note = {
         id: noteId,
