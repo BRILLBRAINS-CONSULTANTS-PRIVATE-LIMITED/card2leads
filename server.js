@@ -2175,6 +2175,14 @@ function rateLimit(req, res, key, limit, windowMs) {
   return true;
 }
 
+// Give back the attempt a request used, for limits meant to count failures
+// only. Several phones on one exhibition wifi share an IP, and a team signing
+// in with the same login must not lock itself out by succeeding.
+function refundRateLimit(req, key) {
+  const bucket = rateLimitBuckets.get(`${key}:${clientIp(req)}`);
+  if (bucket && bucket.count > 0) bucket.count -= 1;
+}
+
 function randomToken(prefix) {
   return `${prefix}_${crypto.randomBytes(24).toString("hex")}`;
 }
@@ -7155,7 +7163,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "wa-checklist-attachments-2026-12-04",
+        build: "multi-device-signin-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -7406,6 +7414,8 @@ async function handleApi(req, res, pathname) {
       if (!user || !user.passwordHash || !passwordOk) {
         return error(res, 401, "Incorrect email or password.");
       }
+      // Only wrong passwords count towards the limit (see refundRateLimit).
+      refundRateLimit(req, "auth-login");
       if (user.status === "pending_verification" && user.emailVerified === false) {
         return error(res, 403, "Please verify your email before logging in.", {
           verificationRequired: true,
@@ -7461,6 +7471,7 @@ async function handleApi(req, res, pathname) {
       rec.attempts += 1;
       if (hashOtp(phone, code) !== rec.hash) return error(res, 401, "Incorrect code. Please try again.");
       otpStore.delete(phone); // one-time use
+      refundRateLimit(req, "otp-verify"); // only wrong codes count towards the limit
       // Log in the existing account for this number, or create a new one.
       let user = db.users.find((u) => u.phone && normalizePhoneE164(u.phone) === phone && !u.deletedAt);
       if (!user) {
@@ -12560,6 +12571,9 @@ module.exports = {
   // the data layer that could drift from this one.
   ensureStorage,
   saveDb,
+  readDb,
+  rateLimit,
+  refundRateLimit,
   getDb: () => dbCache,
   paidPaymentsOldestFirst,
   invoiceDateFor,
