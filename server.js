@@ -1219,7 +1219,7 @@ async function persistPostgresDb(db, deletions = new Map()) {
           user.id,
           user.organisationId,
           user.name,
-          user.email,
+          nullable(user.email),
           user.passwordHash,
           Boolean(user.emailVerified),
           user.status || "active",
@@ -1573,7 +1573,8 @@ function rowToUser(row) {
     id: row.id,
     organisationId: row.organisation_id,
     name: row.name,
-    email: row.email,
+    // NULL in Postgres for WhatsApp-only accounts; the app has always used "".
+    email: row.email || "",
     passwordHash: row.password_hash,
     emailVerified: row.email_verified,
     status: row.status,

@@ -23,6 +23,10 @@ create table if not exists users (
   updated_at timestamptz not null default now(),
   data jsonb not null default '{}'::jsonb
 );
+-- WhatsApp (phone OTP) accounts have no email. They are stored as NULL, which
+-- a unique column allows any number of; '' allowed only one such account, so
+-- the second WhatsApp sign-up failed on users_email_key.
+alter table users alter column email drop not null;
 
 create table if not exists sessions (
   id text primary key,
