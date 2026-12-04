@@ -1385,3 +1385,30 @@ test("an account that has not paid gets no scans", () => {
   assert.equal(usage.remaining, 0);
   assert.equal(usage.requiresPayment, true);
 });
+
+// After Embedded Signup the client still has steps to do in Meta itself.
+// Business verification cannot be done for them by a Tech Provider, so the
+// checklist has to name it and link straight to their Security Center.
+test("the WhatsApp setup checklist names what is left and links to it", () => {
+  const { whatsappSetupChecklist } = require("../server.js");
+  const fresh = whatsappSetupChecklist({ wabaId: "111", businessId: "222", displayName: "ABC Jewels", displayNumber: "+91 98765 43210",
+    nameStatus: "PENDING_REVIEW", paymentMethod: "missing", businessVerification: "not_verified", accountReview: "PENDING" });
+  const step = (list, key) => list.find((item) => item.key === key);
+  assert.equal(step(fresh, "number").status, "done");
+  assert.equal(step(fresh, "displayName").status, "pending");
+  assert.equal(step(fresh, "payment").status, "todo");
+  assert.equal(step(fresh, "verification").status, "todo");
+  assert.equal(step(fresh, "verification").actionUrl, "https://business.facebook.com/settings/security-center?business_id=222");
+  assert.match(step(fresh, "verification").text, /250 customers a day/);
+  assert.equal(step(fresh, "review").status, "pending");
+
+  const done = whatsappSetupChecklist({ wabaId: "111", nameStatus: "APPROVED", paymentMethod: "added", businessVerification: "verified", accountReview: "APPROVED" });
+  assert.ok(done.every((item) => item.status === "done"), "a fully set-up account shows every step done");
+  assert.equal(step(done, "verification").actionLabel, "");
+
+  // Meta not answering is "unknown", never a false "done".
+  const unread = whatsappSetupChecklist({ wabaId: "111", nameStatus: "", paymentMethod: "", businessVerification: "", accountReview: "" });
+  assert.equal(step(unread, "payment").status, "unknown");
+  assert.equal(step(unread, "verification").status, "unknown");
+  assert.equal(step(unread, "verification").actionUrl, "https://business.facebook.com/settings/security-center");
+});

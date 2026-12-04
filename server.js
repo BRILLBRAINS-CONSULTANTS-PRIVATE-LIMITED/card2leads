@@ -6711,11 +6711,16 @@ async function whatsappAccountHealth(account, allowRepair = true) {
     const repaired = await whatsappRepairWaba(account).catch(() => null);
     if (repaired && repaired.waba_id !== account.waba_id) return whatsappAccountHealth(repaired, false);
   }
-  const [verification, wabaHealth, phone, phoneHealth] = await Promise.all([
+  const [verification, wabaHealth, phone, phoneHealth, funding, owner, wabaLimit] = await Promise.all([
     read(`${account.waba_id}?fields=business_verification_status`),
     read(`${account.waba_id}?fields=health_status`),
     read(`${account.phone_number_id}?fields=display_phone_number,verified_name,name_status,quality_rating,messaging_limit_tier,code_verification_status,platform_type`),
-    read(`${account.phone_number_id}?fields=health_status`)
+    read(`${account.phone_number_id}?fields=health_status`),
+    // Read one at a time for the same reason as above: these are newer or
+    // permission-dependent, and a refusal must not blank the rest.
+    read(`${account.waba_id}?fields=primary_funding_id`),
+    read(`${account.waba_id}?fields=owner_business_info`),
+    read(`${account.waba_id}?fields=whatsapp_business_manager_messaging_limit`)
   ]);
   // The number-level health check walks the whole chain (number, WABA,
   // business, app), so prefer it and fall back to the WABA-level one.
@@ -6738,21 +6743,30 @@ async function whatsappAccountHealth(account, allowRepair = true) {
     }
   }
   const number = phone.ok ? phone.data : {};
+  const businessId = owner.ok ? String(owner.data.owner_business_info?.id || "") : "";
+  // Meta moved the daily limit to the account (shared by every number on it);
+  // the per-number field is deprecated but still the fallback.
+  const messagingLimit = String((wabaLimit.ok && wabaLimit.data.whatsapp_business_manager_messaging_limit) || number.messaging_limit_tier || "");
   const result = {
     checkedAt: now(),
     wabaId: account.waba_id,
+    businessId,
     canSend: (health && health.can_send_message) || "",
     accountReview: waba.ok ? String(waba.data.account_review_status || "") : "",
     businessVerification: verification.ok ? String(verification.data.business_verification_status || "") : "",
+    // "added" / "missing", or blank when Meta would not say.
+    paymentMethod: funding.ok ? (funding.data.primary_funding_id ? "added" : "missing") : "",
     displayName: number.verified_name || account.verified_name || "",
+    displayNumber: String(number.display_phone_number || ""),
     nameStatus: String(number.name_status || ""),
     qualityRating: String(number.quality_rating || ""),
-    messagingLimit: String(number.messaging_limit_tier || ""),
+    messagingLimit,
     codeVerification: String(number.code_verification_status || ""),
     platformType: String(number.platform_type || ""),
     issues,
     unreadable: [waba, verification, wabaHealth, phone, phoneHealth].filter((item) => !item.ok).map((item) => item.error)
   };
+  result.checklist = whatsappSetupChecklist(result);
   // Keep the stored copy current so lists and the admin panel do not show the
   // state from the day the number was connected.
   if (pgPool) {
@@ -6762,6 +6776,69 @@ async function whatsappAccountHealth(account, allowRepair = true) {
     ).catch(() => {});
   }
   return result;
+}
+
+// What a client still has to do in Meta after Embedded Signup, built once here
+// so the web app and the phone show the same steps. Business verification is
+// not part of Meta's signup popup and a Tech Provider cannot submit it for a
+// client (partner-led verification is for Select/Premier Solution Partners),
+// so the most we can do is say what is missing and link straight to the page.
+// Status: done | pending (with Meta, nothing to do) | todo | unknown.
+const WA_VERIFIED_PENDING = ["PENDING", "PENDING_NEED_MORE_INFO", "PENDING_SUBMISSION"];
+function whatsappSetupChecklist(health) {
+  const up = (value) => String(value || "").toUpperCase();
+  const waba = encodeURIComponent(health.wabaId || "");
+  const business = health.businessId ? `?business_id=${encodeURIComponent(health.businessId)}` : "";
+  const manager = `https://business.facebook.com/wa/manage/home/?waba_id=${waba}`;
+  const items = [];
+
+  items.push({ key: "number", title: "WhatsApp number connected", status: "done",
+    text: [health.displayNumber, health.displayName].filter(Boolean).join(" · ") || "Connected through Meta." });
+
+  const name = up(health.nameStatus);
+  items.push({ key: "displayName", title: "Display name approved",
+    status: ["APPROVED", "AVAILABLE_WITHOUT_REVIEW"].includes(name) ? "done" : name === "PENDING_REVIEW" ? "pending" : name ? "todo" : "unknown",
+    text: ["APPROVED", "AVAILABLE_WITHOUT_REVIEW"].includes(name) ? `Customers see “${health.displayName || "your business name"}”.`
+      : name === "PENDING_REVIEW" ? "Meta is checking that the name matches your business. Usually within a day or two."
+      : name ? "Set a display name that matches your business name (as on your GST certificate or signboard) and submit it for review."
+      : "Meta did not return the display name status.",
+    actionLabel: name && !["APPROVED", "AVAILABLE_WITHOUT_REVIEW", "PENDING_REVIEW"].includes(name) ? "Open phone numbers" : "",
+    actionUrl: `https://business.facebook.com/wa/manage/phone-numbers/?waba_id=${waba}` });
+
+  const payment = health.paymentMethod;
+  items.push({ key: "payment", title: "Payment method added",
+    status: payment === "added" ? "done" : payment === "missing" ? "todo" : "unknown",
+    text: payment === "added" ? "Meta bills your messages to your own payment method."
+      : payment === "missing" ? "Templates cannot be sent until a card or other payment method is added. In WhatsApp Manager open Account tools → Payment methods."
+      : "Could not read this from Meta. Check WhatsApp Manager → Account tools → Payment methods.",
+    actionLabel: payment === "added" ? "" : "Add payment method", actionUrl: manager });
+
+  const verification = up(health.businessVerification);
+  items.push({ key: "verification", title: "Business verified with Meta",
+    status: verification === "VERIFIED" ? "done" : WA_VERIFIED_PENDING.includes(verification) ? "pending" : verification ? "todo" : "unknown",
+    text: verification === "VERIFIED" ? "Your sending limit can grow past 250 customers a day and you can add more numbers."
+      : verification === "PENDING_NEED_MORE_INFO" ? "Meta has asked for more information. Open Security Center to see what is missing."
+      : verification === "PENDING_SUBMISSION" ? "Started but not submitted yet. Open Security Center to finish it."
+      : WA_VERIFIED_PENDING.includes(verification) ? "Submitted — Meta usually decides within 2 working days."
+      : ["FAILED", "REJECTED", "REVOKED", "EXPIRED"].includes(verification) ? "Verification did not go through. Open Security Center to see why and submit again."
+      : "Not required to start, but until it is done Meta limits this number to 250 customers a day. In Security Center choose Start verification. Keep ready: the business's legal name and address as on your GST certificate, a utility bill, bank statement or GST certificate in that name, a business phone number, and a website or an email on your business's own domain.",
+    actionLabel: verification === "VERIFIED" || verification === "PENDING" ? ""
+      : verification === "PENDING_NEED_MORE_INFO" ? "Open Security Center"
+      : verification === "PENDING_SUBMISSION" ? "Finish verification"
+      : "Verify business",
+    actionUrl: `https://business.facebook.com/settings/security-center${business}` });
+
+  const review = up(health.accountReview);
+  items.push({ key: "review", title: "Account reviewed by Meta",
+    status: review === "APPROVED" ? "done" : review === "REJECTED" ? "todo" : review ? "pending" : "unknown",
+    text: review === "APPROVED" ? "Templates can be approved and sent."
+      : review === "REJECTED" ? "Meta rejected this account. Open Business Support Home to see the reason and request a review."
+      : review ? "A one-time check by Meta, usually within 24 hours. Templates stay pending until it finishes."
+      : "Meta did not return the review status.",
+    actionLabel: review === "REJECTED" ? "See the reason" : "",
+    actionUrl: "https://business.facebook.com/business-support-home" });
+
+  return items;
 }
 
 // Per-ORGANISATION enablement, controlled from the admin panel. An org whose
@@ -7078,7 +7155,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "export-all-fields-2026-12-04",
+        build: "wa-checklist-attachments-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -11669,7 +11746,8 @@ function serveWhatsappConnectPage(req, res) {
 </style></head><body>
 <div class="card">
   <h1>Connect WhatsApp</h1>
-  <p>This links your WhatsApp Business number to Card2Leads through Meta. Use your existing WhatsApp Business app number (Coexistence) or a new one. Afterwards, add a payment method on the WABA so Meta can bill per message.</p>
+  <p>This links your WhatsApp Business number to Card2Leads through Meta. Use your existing WhatsApp Business app number (Coexistence) or a new one.</p>
+  <p>After connecting, two things are done in Meta itself: add a payment method so Meta can bill per message, and verify your business (GST certificate or a utility bill in the business name) to lift the starting limit of 250 customers a day. The Campaigns tab shows a checklist with direct links.</p>
   <div id="wa-cfg" data-app-id="${esc(META_APP_ID)}" data-config-id="${esc(WHATSAPP_ES_CONFIG_ID)}" data-graph="${esc(WHATSAPP_GRAPH_VERSION)}" data-complete-url="/api/whatsapp/connect-complete"></div>
   <button id="wa-start" type="button">Start WhatsApp signup</button>
   <button id="wa-return" type="button">Return to the app</button>
@@ -12476,6 +12554,7 @@ function crc32(buffer) {
 module.exports = {
   planUsageFor: planUsage,
   whatsappEnabledForOrg,
+  whatsappSetupChecklist,
   // Enough for a one-off maintenance script to open the same database the
   // server uses, change something and write it back, without a second copy of
   // the data layer that could drift from this one.

@@ -6646,7 +6646,10 @@ const waLanguageLabel = (code) => (WA_LANGUAGES.find(([value]) => value === code
 const WA_MEDIA_RULES = {
   IMAGE: { accept: ["image/jpeg", "image/png"], maxMb: 5, label: "JPG or PNG, up to 5 MB" },
   VIDEO: { accept: ["video/mp4", "video/3gpp"], maxMb: 16, label: "MP4, up to 16 MB" },
-  DOCUMENT: { accept: ["application/pdf"], maxMb: 100, label: "PDF, up to 100 MB" }
+  // Any of WhatsApp's document types; PDF is recommended because every phone
+  // previews it inline. Capped at 80 MB so the upload stays inside the
+  // server's request limit once encoded.
+  DOCUMENT: { accept: ["application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "text/plain"], maxMb: 80, label: "PDF (recommended), Word, Excel, PowerPoint or text, up to 80 MB" }
 };
 
 // Starting points for an SME at an exhibition. Each fills the builder; the
@@ -6728,7 +6731,7 @@ function waPreviewHtml(spec) {
   if (format === "TEXT" && header.text) headerHtml = `<div class="wa-pv-htext">${waFormatText(waFillVars(header.text, [header.headerExample]))}</div>`;
   else if (format === "IMAGE") headerHtml = header.hasMedia ? `<img class="wa-pv-media" data-wa-media alt="Header image">` : `<div class="wa-pv-media wa-pv-ph">Image header — attach an image</div>`;
   else if (format === "VIDEO") headerHtml = header.hasMedia ? `<video class="wa-pv-media" data-wa-media muted playsinline controls></video>` : `<div class="wa-pv-media wa-pv-ph">Video header — attach a video</div>`;
-  else if (format === "DOCUMENT") headerHtml = `<div class="wa-pv-doc"><span class="wa-pv-docicon">PDF</span><span>${escapeHtml(header.fileName || "Attach a PDF")}</span></div>`;
+  else if (format === "DOCUMENT") headerHtml = `<div class="wa-pv-doc"><span class="wa-pv-docicon">${escapeHtml(((header.fileName || "").match(/.([a-z0-9]{2,4})$/i)?.[1] || "DOC").toUpperCase())}</span><span>${escapeHtml(header.fileName || "Attach a document")}</span></div>`;
   const bodyHtml = spec.bodyText
     ? waFormatText(waFillVars(spec.bodyText, spec.examples))
     : `<span class="wa-pv-empty">Your message appears here as you type…</span>`;
@@ -6805,7 +6808,7 @@ function waLoadIntoBuilder(template) {
 }
 
 // ---- Campaigns: account health (live from Meta) --------------------------
-const WA_LIMIT_LABELS = { TIER_50: "50", TIER_250: "250", TIER_1K: "1,000", TIER_2K: "2,000", TIER_10K: "10,000", TIER_100K: "100,000", TIER_UNLIMITED: "Unlimited" };
+const WA_LIMIT_LABELS = { TIER_50: "50", TIER_250: "250", TIER_1K: "1,000", TIER_2K: "2,000", TIER_10K: "10,000", TIER_100K: "100,000", TIER_UNLIMITED: "Unlimited", UNTIERED: "Not set yet" };
 const waTitleish = (value) => { const s = String(value || "").toLowerCase().replace(/_/g, " "); return s.charAt(0).toUpperCase() + s.slice(1); };
 
 async function loadWhatsAppHealth() {
@@ -6837,7 +6840,7 @@ function waHealthRows(health) {
     { label: "Quality rating", tone: quality === "GREEN" ? "ok" : quality === "RED" ? "warn" : quality === "YELLOW" ? "pending" : "",
       text: !quality || quality === "UNKNOWN" ? "Not rated yet" : waTitleish(quality) },
     { label: "Daily sending limit", tone: "",
-      text: limit ? `${WA_LIMIT_LABELS[limit] || waTitleish(limit)} customers / day` : "Unknown" }
+      text: limit === "UNTIERED" ? "Not set yet" : limit ? `${WA_LIMIT_LABELS[limit] || waTitleish(limit)} customers / day` : "Unknown" }
   ];
 }
 
@@ -6860,7 +6863,9 @@ function waPendingReasons(health, pendingCount) {
     if (issue.severity === "info") continue;
     reasons.push({ tone: issue.severity === "blocked" ? "warn" : "pending", title: issue.description || "Meta reported a problem with this account", text: issue.solution || "" });
   }
-  if (verification && verification !== "VERIFIED") reasons.push({ tone: "info", title: "Business not verified yet",
+  // The setup checklist covers verification with a direct link; only fall back
+  // to this note for a server too old to send the checklist.
+  if (verification && verification !== "VERIFIED" && !(health.checklist || []).length) reasons.push({ tone: "info", title: "Business not verified yet",
     text: "Not required for template approval, but verifying the business in Meta Business Settings raises the daily sending limit above the starter tier." });
   if (pendingCount && !reasons.some((reason) => reason.tone !== "info")) reasons.push({ tone: "info", title: "Nothing on the account is holding templates back",
     text: "Meta's template review normally takes minutes to 24 hours. If one has been pending longer than that, delete it and resubmit with clear, real wording — test text such as \"hi test\" is often held back or rejected." });
@@ -6878,7 +6883,19 @@ function waHealthPanel(account, pendingCount) {
   if (health.error) return `<div class="account-block wa-health">${head}<p class="bad">Couldn't check with Meta: ${escapeHtml(health.error)}</p></div>`;
   const nothingRead = !health.accountReview && !health.canSend && !health.nameStatus && (health.unreadable || []).length;
   const reasons = waPendingReasons(health, pendingCount);
+  const checklist = Array.isArray(health.checklist) ? health.checklist : [];
+  const openSteps = checklist.filter((item) => item.status !== "done").length;
+  const checklistHtml = checklist.length ? `<div class="wa-checklist">
+      <h4>${openSteps ? `Finish setting up · ${checklist.length - openSteps} of ${checklist.length} done` : "Set up complete"}</h4>
+      ${checklist.map((item) => `<div class="wa-check wa-check-${escapeAttr(item.status)}">
+        <span class="wa-check-dot" aria-hidden="true">${item.status === "done" ? "✓" : item.status === "pending" ? "…" : item.status === "todo" ? "!" : "?"}</span>
+        <div class="wa-check-body"><strong>${escapeHtml(item.title)}</strong>${item.status === "pending" ? ` <span class="muted">· with Meta</span>` : ""}
+          <p>${escapeHtml(item.text || "")}</p>
+          ${item.actionLabel && item.actionUrl ? `<a href="${escapeAttr(item.actionUrl)}" target="_blank" rel="noopener">${escapeHtml(item.actionLabel)} ↗</a>` : ""}
+        </div></div>`).join("")}
+    </div>` : "";
   return `<div class="account-block wa-health">${head}
+    ${checklistHtml}
     <div class="wa-health-grid">${waHealthRows(health).map((row) => `<div class="wa-health-item"><span>${escapeHtml(row.label)}</span><strong class="wa-tone-${row.tone || "none"}">${escapeHtml(row.text)}</strong></div>`).join("")}</div>
     ${nothingRead ? `<p class="bad" style="margin-top:10px">Meta didn't return this account's details: ${escapeHtml(health.unreadable[0])}</p>` : ""}
     ${reasons.length ? `<div class="wa-reasons"><h4>${pendingCount ? `Why ${pendingCount === 1 ? "a template is" : `${pendingCount} templates are`} still pending` : "What Meta is reporting"}</h4>
@@ -7007,6 +7024,18 @@ function whatsappView() {
     .whatsapp-view .wa-tone-bg-pending{background:#fff7eb;border-left:3px solid #e0a33b}
     .whatsapp-view .wa-tone-bg-warn{background:#fdf0ef;border-left:3px solid #d9534f}
     .whatsapp-view .wa-tone-bg-info{background:#f1f6fd;border-left:3px solid #6b9be0}
+    .whatsapp-view .wa-checklist{margin-top:12px;border:1px solid #eceff3;border-radius:12px;padding:12px 14px}
+    .whatsapp-view .wa-checklist h4{margin:0 0 4px;font-size:14px}
+    .whatsapp-view .wa-check{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid #f1f3f6}
+    .whatsapp-view .wa-check:first-of-type{border-top:0}
+    .whatsapp-view .wa-check-dot{flex:0 0 22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:13px;font-weight:700;color:#fff;background:#c5cbd3}
+    .whatsapp-view .wa-check-done .wa-check-dot{background:#1a7f37}
+    .whatsapp-view .wa-check-pending .wa-check-dot{background:#e0a33b}
+    .whatsapp-view .wa-check-todo .wa-check-dot{background:#d9534f}
+    .whatsapp-view .wa-check-body{flex:1;min-width:0}
+    .whatsapp-view .wa-check-body strong{font-size:14px;color:#1b2942}
+    .whatsapp-view .wa-check-body p{margin:3px 0 0;font-size:13px;color:#44505c;line-height:1.45}
+    .whatsapp-view .wa-check-body a{display:inline-block;margin-top:6px;font-size:13px;font-weight:600}
   </style>`;
 
   if (wa.config && !wa.config.configured) {
@@ -7088,7 +7117,7 @@ function whatsappView() {
       <div class="account-block">
         <h3>Start from a ready-made template</h3>
         <p class="muted">Written for businesses following up after an exhibition. Pick one, edit it to suit you, and submit.</p>
-        <div class="wa-presets">${WA_PRESET_TEMPLATES.map((preset) => `<button type="button" class="wa-preset" data-wa-preset="${escapeAttr(preset.key)}"><strong>${escapeHtml(preset.title)}</strong><span>${preset.category === "UTILITY" ? "Utility" : "Marketing"}${["IMAGE", "VIDEO", "DOCUMENT"].includes(preset.headerType) ? ` · ${preset.headerType === "DOCUMENT" ? "PDF" : preset.headerType.toLowerCase()} header` : ""}</span></button>`).join("")}</div>
+        <div class="wa-presets">${WA_PRESET_TEMPLATES.map((preset) => `<button type="button" class="wa-preset" data-wa-preset="${escapeAttr(preset.key)}"><strong>${escapeHtml(preset.title)}</strong><span>${preset.category === "UTILITY" ? "Utility" : "Marketing"}${["IMAGE", "VIDEO", "DOCUMENT"].includes(preset.headerType) ? ` · ${preset.headerType === "DOCUMENT" ? "document" : preset.headerType.toLowerCase()} header` : ""}</span></button>`).join("")}</div>
       </div>
       <div class="account-block" id="waBuilder">
         <div class="wa-mgmt-head"><h3>Create a template</h3>${draft.name || draft.body ? `<button type="button" class="link-button" id="waTplReset">Start over</button>` : ""}</div>
@@ -7100,7 +7129,7 @@ function whatsappView() {
               <label>Language<select id="waTplLang">${WA_LANGUAGES.map(([code, label]) => opt(code, label, draft.language)).join("")}</select><span class="field-help">Same name in another language adds a language version.</span></label>
             </div>
             <label>Category<select id="waTplCategory">${opt("MARKETING", "Marketing — offers, invites, follow-ups", draft.category)}${opt("UTILITY", "Utility — order or account updates", draft.category)}${opt("AUTHENTICATION", "Authentication — one-time codes", draft.category)}</select></label>
-            <label>Header<select id="waTplHeaderType">${opt("NONE", "None", draft.headerType)}${opt("TEXT", "Text", draft.headerType)}${opt("IMAGE", "Image", draft.headerType)}${opt("VIDEO", "Video", draft.headerType)}${opt("DOCUMENT", "Document (PDF)", draft.headerType)}</select></label>
+            <label>Header<select id="waTplHeaderType">${opt("NONE", "None", draft.headerType)}${opt("TEXT", "Text", draft.headerType)}${opt("IMAGE", "Image", draft.headerType)}${opt("VIDEO", "Video", draft.headerType)}${opt("DOCUMENT", "Document", draft.headerType)}</select></label>
             <div id="waTplHeaderTextWrap" ${draft.headerType === "TEXT" ? "" : 'style="display:none"'}>
               <label>Header text<input id="waTplHeaderText" maxlength="60" placeholder="Festive offer" value="${escapeAttr(draft.headerText)}"/></label>
               <label id="waTplHeaderExampleWrap" ${waVarNumbers(draft.headerText).length ? "" : 'style="display:none"'}>Example for the header {{1}}<input id="waTplHeaderExample" value="${escapeAttr(draft.headerExample)}" placeholder="e.g. Diwali"/></label>
@@ -7371,7 +7400,7 @@ function wireWaTemplates(node) {
     state.waDraft = draft;
     const media = ["IMAGE", "VIDEO", "DOCUMENT"].includes(draft.headerType);
     const needsLink = draft.buttons.some((button) => button.type === "URL" && !button.url);
-    state.waCopyNote = `“${preset.title}” loaded.${media ? ` Attach the ${draft.headerType === "DOCUMENT" ? "PDF" : draft.headerType.toLowerCase()} for the header.` : ""}${needsLink ? " Add your website link to the button." : ""} Adjust the wording to suit you, then submit.`;
+    state.waCopyNote = `“${preset.title}” loaded.${media ? ` Attach the ${draft.headerType === "DOCUMENT" ? "document" : draft.headerType.toLowerCase()} for the header.` : ""}${needsLink ? " Add your website link to the button." : ""} Adjust the wording to suit you, then submit.`;
     state.waScrollToBuilder = true;
     render();
   }));
@@ -7460,11 +7489,16 @@ function wireWaTemplates(node) {
     const file = fileInput.files && fileInput.files[0];
     const rule = WA_MEDIA_RULES[draft.headerType];
     if (!file || !rule) return;
-    if (!rule.accept.includes(file.type)) { fileInput.value = ""; setMessage(`That file type isn't supported for this header — choose a ${rule.label} file.`, true); return; }
+    // Some browsers report no type for Office files; fall back to the extension.
+    const byExtension = { pdf: "application/pdf", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xls: "application/vnd.ms-excel", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ppt: "application/vnd.ms-powerpoint", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation", txt: "text/plain", mp4: "video/mp4", "3gp": "video/3gpp", jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png" };
+    const fileType = file.type || byExtension[String(file.name.split(".").pop() || "").toLowerCase()] || "";
+    if (!rule.accept.includes(fileType)) { fileInput.value = ""; setMessage(`That file type isn't supported for this header — choose a ${rule.label} file.`, true); return; }
     if (file.size > rule.maxMb * 1024 * 1024) { fileInput.value = ""; setMessage(`That file is ${(file.size / 1048576).toFixed(1)} MB — Meta's limit for this header is ${rule.maxMb} MB.`, true); return; }
     const reader = new FileReader();
     reader.onload = () => {
-      draft.mediaDataUrl = String(reader.result || "");
+      // Carry the type worked out above, so a file the browser left untyped
+      // does not reach Meta as application/octet-stream.
+      draft.mediaDataUrl = String(reader.result || "").replace(/^data:[^;,]*/, `data:${fileType}`);
       draft.mediaFileName = file.name;
       draft.mediaUrl = "";
       render();
@@ -7510,7 +7544,7 @@ function wireWaTemplates(node) {
     const missing = vars.filter((n) => !String(draft.examples[String(n)] || "").trim());
     if (missing.length) problems.push(`Add an example value for ${missing.map((n) => `{{${n}}}`).join(", ")}.`);
     const media = ["IMAGE", "VIDEO", "DOCUMENT"].includes(draft.headerType);
-    if (media && !draft.mediaDataUrl && !String(draft.mediaUrl || "").trim()) problems.push(`Attach the ${draft.headerType === "DOCUMENT" ? "PDF" : draft.headerType.toLowerCase()} for the header.`);
+    if (media && !draft.mediaDataUrl && !String(draft.mediaUrl || "").trim()) problems.push(`Attach the ${draft.headerType === "DOCUMENT" ? "document" : draft.headerType.toLowerCase()} for the header.`);
     if (draft.headerType === "TEXT" && !String(draft.headerText || "").trim()) problems.push("Write the header text, or set the header to None.");
     if (draft.headerType === "TEXT" && waVarNumbers(draft.headerText).length && !String(draft.headerExample || "").trim()) problems.push("Add an example for the header variable.");
     const buttons = [];
@@ -7618,7 +7652,7 @@ async function completeWhatsAppConnect(code, sessionInfo) {
       wabaId: sessionInfo?.waba_id || sessionInfo?.wabaId || "",
       phoneNumberId: sessionInfo?.phone_number_id || sessionInfo?.phoneNumberId || ""
     }});
-    setMessage("WhatsApp connected. Finish by adding a payment method on the WABA in WhatsApp Manager so Meta can bill per message.");
+    setMessage("WhatsApp connected. Two steps are left in Meta: add a payment method, and verify your business to lift the 250-customers-a-day limit. The checklist under Account health links to both.");
     await loadWhatsAppOverview();
   } catch (err) { setMessage(err.message, true); }
 }
