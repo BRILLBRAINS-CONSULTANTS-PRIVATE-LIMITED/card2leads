@@ -4757,14 +4757,14 @@ async function transcribeWithGoogleStt(buffer, mimeType, languageCode = GOOGLE_S
   };
 }
 
-async function transcribeWithOpenAI(buffer, mimeType, language = VOICE_STT_LANGUAGE) {
+async function openAiTranscriptionRequest(buffer, mimeType, language, prompt) {
   const form = new FormData();
   form.append("model", process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-4o-mini-transcribe");
   form.append("file", new Blob([buffer], { type: mimeType }), `voice-note.${audioExtension(mimeType)}`);
   // Without these the model free-detects and lands on Chinese for accented
   // Hindi (see VOICE_STT_LANGUAGE).
   form.append("language", language);
-  if (VOICE_STT_PROMPT) form.append("prompt", VOICE_STT_PROMPT);
+  if (prompt) form.append("prompt", prompt);
   const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
     method: "POST",
     headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
@@ -4772,16 +4772,97 @@ async function transcribeWithOpenAI(buffer, mimeType, language = VOICE_STT_LANGU
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error?.message || "OpenAI transcription failed.");
-  const transcript = cleanText(data.text || "");
+  return { text: cleanText(data.text || ""), language: data.language };
+}
+
+async function transcribeWithOpenAI(buffer, mimeType, language = VOICE_STT_LANGUAGE) {
+  const first = await openAiTranscriptionRequest(buffer, mimeType, language, VOICE_STT_PROMPT);
+  let transcript = first.text;
   if (transcriptLooksMisdetected(transcript, language)) {
     throw new Error("The recording could not be understood. Please record it again, a little closer to the microphone.");
   }
+  // Spoken Hindi and Urdu are the same speech, so even with language=hi the
+  // model now and then writes Hindi in Urdu (Arabic) script - most often on a
+  // short or clipped recording such as the first one after the microphone
+  // permission prompt. Ask again with a sentence in the chosen script (the
+  // model follows the prompt's script), and if it still answers in Arabic
+  // script, transliterate. Only reached when there was real speech, so the
+  // prompt cannot turn silence into invented text.
+  if (transcriptInWrongScript(transcript, language)) {
+    try {
+      const retry = await openAiTranscriptionRequest(buffer, mimeType, language, STT_SCRIPT_PROMPTS[language] || "");
+      if (retry.text && !transcriptInWrongScript(retry.text, language) && !transcriptLooksMisdetected(retry.text, language)) transcript = retry.text;
+    } catch {
+      // fall through to transliteration
+    }
+    if (transcriptInWrongScript(transcript, language)) {
+      const converted = await transliterateTranscript(transcript, language);
+      if (!converted || transcriptInWrongScript(converted, language)) {
+        throw new Error("The recording could not be understood. Please record it again, a little closer to the microphone.");
+      }
+      transcript = converted;
+    }
+  }
   return {
     transcript,
-    language: data.language || VOICE_STT_LANGUAGE,
+    language: first.language || VOICE_STT_LANGUAGE,
     provider: "openai_transcribe",
     confidence: 0
   };
+}
+
+// The script each voice language is written in, and a short sentence in that
+// script used as a transcription hint.
+const STT_SCRIPTS = Object.freeze({
+  hi: "Devanagari", mr: "Devanagari", en: "Latin", gu: "Gujarati", bn: "Bengali",
+  ta: "Tamil", te: "Telugu", kn: "Kannada", ml: "Malayalam", pa: "Gurmukhi"
+});
+const STT_SCRIPT_PROMPTS = Object.freeze({
+  hi: "नमस्ते, यह बातचीत हिंदी में है।",
+  mr: "नमस्कार, हे बोलणे मराठीत आहे.",
+  en: "Hello, this note is in English.",
+  gu: "નમસ્તે, આ વાતચીત ગુજરાતીમાં છે.",
+  bn: "নমস্কার, এই কথোপকথন বাংলায়।",
+  ta: "வணக்கம், இது தமிழில் பேசப்பட்டது.",
+  te: "నమస్కారం, ఇది తెలుగులో మాట్లాడినది.",
+  kn: "ನಮಸ್ಕಾರ, ಇದು ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡಿದ್ದು.",
+  ml: "നമസ്കാരം, ഇത് മലയാളത്തിൽ സംസാരിച്ചതാണ്.",
+  pa: "ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਇਹ ਗੱਲਬਾਤ ਪੰਜਾਬੀ ਵਿੱਚ ਹੈ।"
+});
+
+// Mostly Arabic-script letters when the chosen language is not written in it
+// (none of the voice languages is): Hindi that came back as Urdu.
+function transcriptInWrongScript(transcript, language) {
+  if (!STT_SCRIPTS[String(language || "").toLowerCase()]) return false;
+  const letters = String(transcript || "").match(/\p{L}/gu) || [];
+  if (!letters.length) return false;
+  const arabic = letters.filter((ch) => /\p{Script=Arabic}/u.test(ch)).length;
+  return arabic / letters.length > 0.3;
+}
+
+async function transliterateTranscript(transcript, language) {
+  const script = STT_SCRIPTS[String(language || "").toLowerCase()];
+  if (!script || !process.env.OPENAI_API_KEY) return "";
+  try {
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: process.env.OPENAI_VOICE_NOTE_MODEL || OPENAI_MODEL,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: `This is a speech transcript of someone speaking ${script === "Latin" ? "English or Hinglish" : `in the language written in ${script} script`}, but it was written in Urdu (Arabic) script by mistake. Rewrite it letter for letter in ${script} script. Transliterate only: do not translate, summarise, add or drop anything. Keep numbers, names and English words as they were spoken (English words in Latin letters). Return JSON {"text":"..."}.` },
+          { role: "user", content: transcript }
+        ]
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) return "";
+    return cleanText(parseJsonContent(data.choices?.[0]?.message?.content || "{}").text || "");
+  } catch {
+    return "";
+  }
 }
 
 async function structureVoiceTranscript(transcript) {
@@ -7163,7 +7244,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "multi-device-signin-2026-12-04",
+        build: "hindi-script-fix-2026-12-04",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -12566,6 +12647,8 @@ module.exports = {
   planUsageFor: planUsage,
   whatsappEnabledForOrg,
   whatsappSetupChecklist,
+  transcribeAudio,
+  transcriptInWrongScript,
   // Enough for a one-off maintenance script to open the same database the
   // server uses, change something and write it back, without a second copy of
   // the data layer that could drift from this one.
