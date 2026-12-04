@@ -220,6 +220,8 @@ function withinAddedPreset(createdAt, preset) {
 }
 
 const contactFields = Object.keys(fieldLabels);
+// Free-text fields that get a "Speak" button for dictation.
+const DICTATION_FIELDS = new Set(["notes"]);
 
 // Inline icons for the public "how it works" flow. Kept as crisp SVG (not a
 // bitmap illustration) so the step text stays sharp and correctly spelled.
@@ -4086,6 +4088,7 @@ function inputField(field, value, multiline = false, confidence = undefined) {
       <span class="field-label-row">
         <span>${fieldLabels[field]}${required ? " *" : ""}</span>
         ${needsCheck ? `<span class="field-check">Please check</span>` : ""}
+        ${DICTATION_FIELDS.has(field) ? dictateButtonHtml(fieldLabels[field]) : ""}
       </span>
       ${input}
     </label>
@@ -4357,10 +4360,10 @@ function showVoiceNoteModal(targetType, targetIds, targetLabel) {
           <p class="voice-edit-hint muted">Review the transcript and fields below. You can edit anything or fill in blanks before applying.</p>
           <label>Voice-note transcript <textarea id="voiceTranscript" rows="4" placeholder="What was said (edit if the transcription got anything wrong)"></textarea></label>
           <div class="grid two">
-            <label>Interest <input id="voiceInterest" placeholder="e.g. bridal collection" /></label>
-            <label>Budget <input id="voiceBudget" placeholder="e.g. 2 lakh" /></label>
-            <label>Follow-up <input id="voiceFollowUp" placeholder="e.g. next week" /></label>
-            <label>Special requirement <input id="voiceRequirement" placeholder="e.g. custom sizing" /></label>
+            <label><span class="field-label-row"><span>Interest</span>${dictateButtonHtml("Interest")}</span><input id="voiceInterest" placeholder="e.g. bridal collection" /></label>
+            <label><span class="field-label-row"><span>Budget</span>${dictateButtonHtml("Budget")}</span><input id="voiceBudget" placeholder="e.g. 2 lakh" /></label>
+            <label><span class="field-label-row"><span>Follow-up</span>${dictateButtonHtml("Follow-up")}</span><input id="voiceFollowUp" placeholder="e.g. next week" /></label>
+            <label><span class="field-label-row"><span>Special requirement</span>${dictateButtonHtml("Special requirement")}</span><input id="voiceRequirement" placeholder="e.g. custom sizing" /></label>
           </div>
           <div id="voiceAudioLink"></div>
         </div>
@@ -4735,6 +4738,160 @@ function blobToDataUrl(blob) {
     reader.readAsDataURL(blob);
   });
 }
+
+// ---- Dictation: a "Speak" button beside a field ---------------------------
+// Click Speak, talk, click Stop: what was said is added to the end of the
+// field. The audio is only used to make the text; the server keeps nothing.
+const DICTATION_LANGUAGES = [["hi-IN", "Hindi"], ["en-IN", "English"], ["ta-IN", "Tamil"], ["te-IN", "Telugu"], ["mr-IN", "Marathi"], ["gu-IN", "Gujarati"], ["bn-IN", "Bengali"], ["kn-IN", "Kannada"]];
+const DICTATION_LANGUAGE_KEY = "card2leads.dictationLanguage";
+// Loudest sample below this for the whole recording means the microphone gave
+// silence - usually a call or another app holding it.
+const DICTATION_SILENT_PEAK = 0.004;
+const DICTATION_MAX_MS = 60000;
+const MIC_SILENT_MESSAGE = "We couldn't hear anything. If you're on a call, end it first (calls can block the microphone), then try again.";
+const MIC_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>`;
+let activeDictation = null;
+
+// A span with role=button, not a <button>: these sit inside the field's
+// <label>, and a real button would become the label's target, so clicking
+// the field's name would start recording instead of focusing the field.
+function dictateButtonHtml(label) {
+  return `<span role="button" tabindex="0" class="dictate-btn" data-dictate aria-label="Speak to fill ${escapeAttr(label)}">${MIC_ICON}<span data-dictate-text>Speak</span></span>`;
+}
+
+function dictationLanguage() {
+  const saved = localStorage.getItem(DICTATION_LANGUAGE_KEY);
+  return DICTATION_LANGUAGES.some(([code]) => code === saved) ? saved : "hi-IN";
+}
+
+function dictationStatus(button, text, bad = false) {
+  let status = button.parentElement.querySelector(":scope > .dictate-status");
+  if (!status) {
+    status = document.createElement("span");
+    status.className = "dictate-status";
+    status.setAttribute("aria-live", "polite");
+    button.insertAdjacentElement("afterend", status);
+  }
+  status.textContent = text;
+  status.classList.toggle("bad", bad);
+}
+
+async function startDictation(button) {
+  const field = button.closest("label")?.querySelector("textarea, input:not([type=hidden])");
+  if (!field) return;
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    dictationStatus(button, "This browser can't record audio. Try Chrome or Edge.", true);
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    dictationStatus(button, "Allow microphone access for this site to speak into fields.", true);
+    return;
+  }
+  const preferred = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
+  const recorder = MediaRecorder.isTypeSupported(preferred) ? new MediaRecorder(stream, { mimeType: preferred }) : new MediaRecorder(stream);
+  const chunks = [];
+  const startedAt = Date.now();
+  let peak = null;
+  let audioContext = null;
+  let levelTimer = null;
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (AudioContextClass) {
+    audioContext = new AudioContextClass();
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 2048;
+    audioContext.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    peak = 0;
+    levelTimer = setInterval(() => {
+      analyser.getFloatTimeDomainData(samples);
+      for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+    }, 150);
+  }
+  // Language picker shown only while recording; the choice is remembered.
+  const languageSelect = document.createElement("select");
+  languageSelect.className = "dictate-language";
+  languageSelect.setAttribute("aria-label", "Language you are speaking");
+  languageSelect.innerHTML = DICTATION_LANGUAGES.map(([code, name]) => `<option value="${code}"${code === dictationLanguage() ? " selected" : ""}>${name}</option>`).join("");
+  languageSelect.addEventListener("change", () => localStorage.setItem(DICTATION_LANGUAGE_KEY, languageSelect.value));
+  button.insertAdjacentElement("afterend", languageSelect);
+
+  const label = button.querySelector("[data-dictate-text]");
+  button.classList.add("recording");
+  dictationStatus(button, "");
+  const tick = setInterval(() => {
+    const seconds = Math.floor((Date.now() - startedAt) / 1000);
+    label.textContent = `Stop ${seconds}s`;
+    if (Date.now() - startedAt >= DICTATION_MAX_MS) stop();
+  }, 250);
+  label.textContent = "Stop 0s";
+
+  const cleanup = () => {
+    clearInterval(tick);
+    if (levelTimer) clearInterval(levelTimer);
+    stream.getTracks().forEach((track) => track.stop());
+    if (audioContext) audioContext.close().catch(() => {});
+    languageSelect.remove();
+    button.classList.remove("recording");
+    activeDictation = null;
+  };
+  const stop = () => { if (recorder.state === "recording") recorder.stop(); };
+  activeDictation = { button, stop };
+
+  recorder.addEventListener("dataavailable", (event) => { if (event.data?.size) chunks.push(event.data); });
+  recorder.addEventListener("stop", async () => {
+    const language = languageSelect.value;
+    const durationMs = Date.now() - startedAt;
+    cleanup();
+    label.textContent = "Writing…";
+    button.dataset.busy = "1";
+    button.setAttribute("aria-disabled", "true");
+    try {
+      if (peak !== null && peak < DICTATION_SILENT_PEAK) throw new Error(MIC_SILENT_MESSAGE);
+      const blob = new Blob(chunks, { type: recorder.mimeType || preferred });
+      if (!blob.size) throw new Error("No audio was captured. Check the microphone and try again.");
+      const audioDataUrl = await blobToDataUrl(blob);
+      const result = await api("/api/dictate", { method: "POST", body: { audioDataUrl, language, durationMs, kind: "text" } });
+      const before = field.value.trim();
+      field.value = before ? `${before}${field.tagName === "TEXTAREA" ? "\n" : " "}${result.text}` : result.text;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.focus();
+      dictationStatus(button, "Added. You can edit it before saving.");
+    } catch (err) {
+      dictationStatus(button, err.message || "That did not work. Please try again.", true);
+    } finally {
+      delete button.dataset.busy;
+      button.removeAttribute("aria-disabled");
+      label.textContent = "Speak";
+    }
+  }, { once: true });
+  recorder.start();
+}
+
+function toggleDictation(button) {
+  if (button.dataset.busy) return;
+  if (activeDictation) {
+    if (activeDictation.button === button) activeDictation.stop();
+    return;
+  }
+  startDictation(button).catch((err) => dictationStatus(button, err.message || "Could not start recording.", true));
+}
+
+document.addEventListener("click", (event) => {
+  const button = event.target.closest?.("[data-dictate]");
+  if (!button) return;
+  // Inside a <label>, a click would otherwise also focus the field.
+  event.preventDefault();
+  toggleDictation(button);
+});
+document.addEventListener("keydown", (event) => {
+  const button = event.target.closest?.("[data-dictate]");
+  if (!button || (event.key !== "Enter" && event.key !== " ")) return;
+  event.preventDefault();
+  toggleDictation(button);
+});
 
 function contactsView() {
   const filters = state.contactFilters || { exhibition: "", assignee: "", city: "", state: "", messaged: "", industry: "", businessType: "", customerStatus: "", salutation: "", eventType: "", leadSource: "", country: "", businessSpecialisation: "", dateAdded: "", eventDate: "", rating: "", anp: "", zone: "", gstNumber: "", grade: "", authorized: "", prospect: "" };

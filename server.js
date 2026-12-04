@@ -4799,6 +4799,42 @@ async function structureVoiceTranscript(transcript) {
   }
 }
 
+// "next Monday", "15 Jan", "kal", "do hafte baad" -> YYYY-MM-DD, relative to
+// today in India. "" when no date can be read from it.
+function todayInIndia() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+
+async function spokenDateToIso(text) {
+  const spoken = cleanText(text);
+  if (!spoken) return "";
+  const direct = dateColumn(spoken);
+  if (direct) return direct;
+  if (!process.env.OPENAI_API_KEY) return "";
+  const today = todayInIndia();
+  const weekday = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", weekday: "long" }).format(new Date());
+  try {
+    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: process.env.OPENAI_VOICE_NOTE_MODEL || OPENAI_MODEL,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: `Today is ${weekday}, ${today} (India). Convert the spoken follow-up date (English, Hindi or Hinglish) to a calendar date. Dates without a year are the next occurrence on or after today. Return JSON {"date":"YYYY-MM-DD"}, or {"date":""} if no date is stated.` },
+          { role: "user", content: spoken }
+        ]
+      })
+    });
+    const data = await response.json();
+    if (!response.ok) return "";
+    return dateColumn(parseJsonContent(data.choices?.[0]?.message?.content || "{}").date) || "";
+  } catch {
+    return "";
+  }
+}
+
 function normalizeVoiceStructure(raw, transcript = "") {
   return {
     interest: cleanText(raw.interest),
@@ -8853,6 +8889,29 @@ async function handleApi(req, res, pathname) {
           return card;
         });
       return send(res, 200, { cards });
+    }
+
+    // Dictation for a single form field (remarks, requirement, follow-up...):
+    // speech in, text out. Unlike a voice note nothing is stored - not the
+    // audio, not a record - and no scan credit is used. kind "date" also turns
+    // what was said ("next Monday", "15 January") into YYYY-MM-DD.
+    if (req.method === "POST" && pathname === "/api/dictate") {
+      if (!rateLimit(req, res, "dictate", 120, 60 * 60 * 1000)) return;
+      const body = await readJson(req);
+      const parsed = parseDataUrl(body.audioDataUrl);
+      if (!parsed || !isSupportedAudioMime(parsed.mimeType)) return error(res, 400, "Record some audio first.");
+      if (parsed.buffer.length > 12 * 1024 * 1024) return error(res, 400, "That recording is too long. Keep it under a minute.");
+      if (parsed.buffer.length < MIN_VOICE_NOTE_BYTES) return error(res, 400, "That was too short. Hold on and speak, then stop.");
+      const transcription = await transcribeAudio(parsed.buffer, parsed.mimeType, body.language);
+      const text = cleanText(transcription.transcript || "");
+      const noSpeech = "We couldn't hear speech in that. If you're on a phone or WhatsApp call, end it first (calls block the microphone), then try again.";
+      if (!text || transcriptTooLongForRecording(text, body.durationMs)) return error(res, 400, noSpeech);
+      if (body.kind === "date") {
+        const date = await spokenDateToIso(text);
+        if (!date) return error(res, 422, `Couldn't work out a date from "${text}". Try saying it like "15 January" or "next Monday".`, { text });
+        return send(res, 200, { text, date });
+      }
+      return send(res, 200, { text });
     }
 
     if (req.method === "POST" && pathname === "/api/voice-notes/transcribe") {
