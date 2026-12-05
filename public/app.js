@@ -2126,12 +2126,12 @@ function showBulkUpdateModal(collectionId, useFilters) {
 }
 
 function prepareBulkUpdateModal(collectionId, useFilters, notice = "") {
-  state.bulkUpdate = { stage: "choose", file: null, fileName: "", fileSize: 0, summary: null, busy: false, notice };
+  state.bulkUpdate = { stage: "choose", file: null, fileName: "", fileSize: 0, summary: null, busy: false, notice, addNew: true };
   rememberBulkUpdateOpen(true);
   state.modal = {
     onClose: () => rememberBulkUpdateOpen(false),
-    title: "Upload contacts",
-    body: "Upload the Excel you downloaded from Contacts, with the columns you changed filled in.",
+    title: "Upload contacts from Excel",
+    body: "Add new contacts from a sheet, or update saved ones. Rows are matched by mobile number: a number already saved updates that contact, a new number adds a contact. You see everything before it is saved.",
     className: "wide-dialog",
     contentHtml: `<div id="bulkUpdateBody"></div>`,
     actions: [{ label: "Close" }],
@@ -2149,7 +2149,7 @@ function renderBulkUpdateBody(node, collectionId, useFilters) {
     body.innerHTML = `
       <div class="upload-done">
         <span class="upload-done-tick" aria-hidden="true">${tickGlyph()}</span>
-        <h4>${summary.updated} contact${summary.updated === 1 ? "" : "s"} updated</h4>
+        <h4>${[summary.added ? `${summary.added} contact${summary.added === 1 ? "" : "s"} added` : "", summary.updated || !summary.added ? `${summary.updated} contact${summary.updated === 1 ? "" : "s"} updated` : ""].filter(Boolean).join(", ")}</h4>
         <p class="muted">${escapeHtml(stateNow.fileName || "The sheet")} has been applied.</p>
         ${summary.notFound ? `<p class="muted">${summary.notFound} row${summary.notFound === 1 ? "" : "s"} matched no saved contact and ${summary.notFound === 1 ? "was" : "were"} left alone.</p>` : ""}
         <button type="button" class="primary" data-bulk-done>Done</button>
@@ -2179,9 +2179,10 @@ function renderBulkUpdateBody(node, collectionId, useFilters) {
     <div class="upload-drop">
       <span class="upload-drop-icon" aria-hidden="true">${uploadGlyph()}</span>
       <button type="button" class="primary" data-bulk-choose>Choose file</button>
-      <p class="muted">Excel (.xlsx) downloaded from Contacts</p>
+      <p class="muted">Excel (.xlsx) or CSV: the blank template, the Excel downloaded from Contacts, or your own sheet. Each new contact needs <b>Name</b>, <b>Company Name</b> and <b>Mobile Number</b>; fill in any other columns you have.</p>
+      <a class="secondary-link" href="/api/contacts/import-template.xlsx" download>Download blank template (all columns)</a>
     </div>`}
-    <input type="file" id="bulkUpdateFile" class="visually-hidden" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+    <input type="file" id="bulkUpdateFile" class="visually-hidden" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" />
     <p class="bulk-update-status" id="bulkUpdateStatus" role="status" aria-live="polite">${stateNow.notice ? escapeHtml(stateNow.notice) : ""}</p>
   `;
 
@@ -2200,10 +2201,40 @@ function renderBulkUpdateBody(node, collectionId, useFilters) {
   body.querySelector("[data-bulk-apply]")?.addEventListener("click", async () => {
     await applyBulkUpdate(node, collectionId, useFilters);
   });
+  body.querySelector("[data-bulk-add-new]")?.addEventListener("change", (event) => {
+    state.bulkUpdate.addNew = event.target.checked;
+    renderBulkUpdateBody(node, collectionId, useFilters);
+  });
+}
+
+function bulkApplyLabel(summary, addNew) {
+  const add = addNew ? summary.willAdd || 0 : 0;
+  const parts = [];
+  if (add) parts.push(`add ${add} new contact${add === 1 ? "" : "s"}`);
+  if (summary.willUpdate) parts.push(`update ${summary.willUpdate} contact${summary.willUpdate === 1 ? "" : "s"}`);
+  const text = parts.join(" and ");
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+}
+
+function bulkAddPreviewHtml(summary, addNew) {
+  if (!summary.willAdd) return "";
+  const rows = (summary.addPreview || []).map((row) => `<tr><td>${escapeHtml(row.name || "—")}</td><td>${escapeHtml(row.companyName || "—")}</td><td>${escapeHtml(row.mobileNumber || "—")}</td></tr>`).join("");
+  return `
+      <label class="bulk-add-toggle"><input type="checkbox" data-bulk-add-new ${addNew ? "checked" : ""} /> Add the ${summary.willAdd} row${summary.willAdd === 1 ? "" : "s"} that ${summary.willAdd === 1 ? "is" : "are"} not saved yet as new contacts</label>
+      ${addNew ? `
+      <div class="bulk-update-table-wrap">
+        <table class="bulk-update-table">
+          <thead><tr><th>New contact</th><th>Business</th><th>Mobile</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        ${summary.willAdd > (summary.addPreview || []).length ? `<p class="muted">Showing the first ${(summary.addPreview || []).length}. All ${summary.willAdd} will be added.</p>` : ""}
+      </div>` : ""}`;
 }
 
 function bulkUpdatePreviewHtml(summary) {
-  if (!summary.willUpdate && !summary.problems?.length) {
+  const addNew = state.bulkUpdate?.addNew !== false;
+  const applyLabel = bulkApplyLabel(summary, addNew);
+  if (!summary.willUpdate && !summary.willAdd && !summary.problems?.length) {
     return `<div class="bulk-update-preview"><p>Nothing in that sheet is different from what is already saved.</p><p class="muted">Mobile Number is how each row is matched, so it cannot be changed here. Saved Contact Name, Remarks and Voice Note are built from other columns and are not read back.</p></div>`;
   }
   const rows = (summary.preview || []).map((update) => {
@@ -2217,9 +2248,10 @@ function bulkUpdatePreviewHtml(summary) {
   return `
     <div class="bulk-update-preview">
       <p class="bulk-update-headline">
-        <b>${summary.willUpdate} contact${summary.willUpdate === 1 ? "" : "s"} would change.</b>
+        ${summary.willAdd ? `<b>${summary.willAdd} new contact${summary.willAdd === 1 ? "" : "s"}.</b> ` : ""}
+        ${summary.willUpdate || !summary.willAdd ? `<b>${summary.willUpdate} saved contact${summary.willUpdate === 1 ? "" : "s"} would change.</b>` : ""}
         ${summary.unchanged ? ` ${summary.unchanged} already match the sheet.` : ""}
-        ${summary.notFound ? ` ${summary.notFound} row${summary.notFound === 1 ? "" : "s"} matched no contact.` : ""}
+        ${summary.notFound ? ` ${summary.notFound} row${summary.notFound === 1 ? "" : "s"} could not be used.` : ""}
         ${summary.rejected ? ` ${summary.rejected} row${summary.rejected === 1 ? "" : "s"} could not be applied.` : ""}
       </p>
       ${summary.problems?.length ? `
@@ -2227,6 +2259,7 @@ function bulkUpdatePreviewHtml(summary) {
         <summary>${summary.problems.length} row${summary.problems.length === 1 ? "" : "s"} to look at</summary>
         <ul>${summary.problems.map((p) => `<li>Row ${p.row}: ${escapeHtml(p.reason || "could not be matched")} <span class="muted">(${escapeHtml(String(p.key || ""))})</span></li>`).join("")}</ul>
       </details>` : ""}
+      ${bulkAddPreviewHtml(summary, addNew)}
       ${rows ? `
       <div class="bulk-update-table-wrap">
         <table class="bulk-update-table">
@@ -2235,7 +2268,7 @@ function bulkUpdatePreviewHtml(summary) {
         </table>
         ${summary.willUpdate > (summary.preview || []).length ? `<p class="muted">Showing the first ${(summary.preview || []).length}. All ${summary.willUpdate} will be updated.</p>` : ""}
       </div>` : ""}
-      ${summary.willUpdate ? `<button type="button" class="primary bulk-apply" data-bulk-apply>Update ${summary.willUpdate} contact${summary.willUpdate === 1 ? "" : "s"}</button>` : ""}
+      ${applyLabel ? `<button type="button" class="primary bulk-apply" data-bulk-apply>${escapeHtml(applyLabel)}</button>` : ""}
     </div>`;
 }
 
@@ -2279,7 +2312,7 @@ async function sendBulkUpdate(apply) {
   const file = state.bulkUpdate?.file;
   if (!file) throw new Error("Choose the filled-in sheet first.");
   const fileBase64 = await readFileAsBase64(file);
-  return api("/api/contacts/bulk-update", { method: "POST", body: { fileBase64, apply } });
+  return api("/api/contacts/bulk-update", { method: "POST", body: { fileBase64, apply, addNew: apply && state.bulkUpdate?.addNew !== false } });
 }
 
 // The dialog reports into itself rather than through a toast, because a toast
@@ -2308,7 +2341,7 @@ async function previewBulkUpdate(node, collectionId, useFilters) {
 
 async function applyBulkUpdate(node, collectionId, useFilters) {
   const button = node.querySelector("[data-bulk-apply]");
-  if (button) { button.disabled = true; button.textContent = "Updating…"; }
+  if (button) { button.disabled = true; button.textContent = "Saving…"; }
   try {
     const result = await sendBulkUpdate(true);
     state.bulkUpdate.summary = result;
@@ -2318,7 +2351,7 @@ async function applyBulkUpdate(node, collectionId, useFilters) {
     // rather than through setMessage, which would re-render and take the
     // dialog's own confirmation down with it.
     await refreshAll();
-    state.message = { text: `${result.updated} contact${result.updated === 1 ? "" : "s"} updated from ${state.bulkUpdate.fileName || "the sheet"}.`, bad: false };
+    state.message = { text: `${[result.added ? `${result.added} added` : "", `${result.updated} updated`].filter(Boolean).join(", ")} from ${state.bulkUpdate.fileName || "the sheet"}.`, bad: false };
     renderBulkUpdateBody(node, collectionId, useFilters);
   } catch (err) {
     if (button) { button.disabled = false; button.textContent = "Try again"; }
@@ -4987,8 +5020,8 @@ function contactsView() {
         <a data-scope-export="xlsx" href="${exportHref("xlsx", activeCollectionId, [], true, downloadFilterActive)}">Excel spreadsheet</a>
         <a data-scope-export="csv" href="${exportHref("csv", activeCollectionId, [], true, downloadFilterActive)}">CSV file</a>
         <a data-scope-export="vcf" href="${exportHref("vcf", activeCollectionId, [], true, downloadFilterActive)}">VCF (phone contacts)</a>
-        <span class="export-sync-heading">Fill in older contacts</span>
-        <button type="button" data-menu-action="bulk-update">Update from a spreadsheet</button>
+        <span class="export-sync-heading">Upload</span>
+        <button type="button" data-menu-action="bulk-update">Upload contacts from Excel</button>
         <span class="export-sync-heading">Google</span>
         ${!google.configured
           ? `<span class="export-sync-note">Google integration is not configured.</span>`

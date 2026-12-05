@@ -8941,6 +8941,9 @@ strong {
 }
 .upload-drop-icon { color: var(--accent-strong, #241c53); line-height: 0; }
 .upload-drop p { margin: 0; font-size: 12.5px; }
+.upload-drop .secondary-link { font-size: 13px; font-weight: 600; color: var(--accent-strong, #241c53); text-decoration: underline; }
+.bulk-add-toggle { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 6px; font-weight: 600; font-size: 13.5px; line-height: 1.35; cursor: pointer; }
+.bulk-add-toggle input { margin-top: 2px; width: 16px; height: 16px; flex: none; }
 
 .upload-file {
   display: flex;

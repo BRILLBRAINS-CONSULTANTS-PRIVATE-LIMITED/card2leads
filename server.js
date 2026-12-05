@@ -7244,7 +7244,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "hindi-script-fix-2026-12-04",
+        build: "excel-import-2026-12-05",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -9366,47 +9366,19 @@ async function handleApi(req, res, pathname) {
       if (!companyName) return error(res, 400, "Enter the business name.");
       if (!mobileNumber) return error(res, 400, "Enter the mobile number.");
 
-      const normalizedMobileNumber = normalizeMobile(mobileNumber);
-      const duplicate = db.contacts.find((c) =>
-        c.organisationId === user.organisationId && !c.deletedAt && c.normalizedMobileNumber === normalizedMobileNumber);
+      // "+91 98250 11111", "09825011111" and "9825011111" are one person.
+      const lastTen = (value) => String(value || "").replace(/\D/g, "").slice(-10);
+      const typedKey = lastTen(mobileNumber);
+      const duplicate = typedKey.length >= 7 && db.contacts.find((c) =>
+        c.organisationId === user.organisationId && !c.deletedAt && lastTen(c.normalizedMobileNumber || c.mobileNumber) === typedKey);
       if (duplicate && !body.allowDuplicate) {
         return error(res, 409, `${duplicate.name || "A saved contact"} already has this mobile number.`, { duplicateId: duplicate.id });
       }
 
       const collection = collectionForUser(db, user, body.collectionId || fields.collectionId);
-      const cleaned = cleanContactFields({ ...fields, name, companyName, mobileNumber });
-      // The Manual tag is what makes these findable later, and is added rather
-      // than replacing whatever tags were typed in.
-      const tags = [...new Set([...String(cleaned.tags || "").split(",").map((t) => t.trim()).filter(Boolean), MANUAL_CONTACT_TAG])].join(", ");
-      const contact = {
-        id: id("con"),
-        organisationId: user.organisationId,
-        ownerId: user.id,
-        collectionId: collection ? collection.id : null,
-        sourceCardId: null,
-        source: "Added manually",
-        uploadedBy: user.name,
-        createdBy: user.id,
-        updatedBy: user.id,
-        createdAt: now(),
-        updatedAt: now(),
-        deletedAt: null,
-        reviewStatus: "Reviewed",
-        duplicateStatus: duplicate ? "kept_both" : "none",
-        needsReview: false,
-        reviewReasons: "",
-        googleSheetsSyncStatus: collection && collection.destinationType === "google" ? "pending" : "not_configured",
-        extractionConfidence: 0,
-        cardImageReference: "",
-        normalizedMobileNumber,
-        ...cleaned,
-        tags,
-        exhibitionName: cleaned.exhibitionName || (collection ? collection.exhibitionName || collection.name || "" : ""),
-        exhibitionDate: cleaned.exhibitionDate || (collection ? collection.exhibitionDate || "" : ""),
-        eventType: cleaned.eventType || MANUAL_CONTACT_EVENT_TYPE,
-        leadSource: cleaned.leadSource || MANUAL_CONTACT_EVENT_TYPE
-      };
-      applyDerivedContactFields(contact);
+      const contact = newTypedInContact(user, { ...fields, name, companyName, mobileNumber }, collection, {
+        source: "Added manually", tag: MANUAL_CONTACT_TAG, duplicate: Boolean(duplicate)
+      });
       db.contacts.unshift(contact);
       audit(db, user, "contact.added_manually", "contact", contact.id, { name: contact.name });
       await saveDb(db);
@@ -9867,6 +9839,17 @@ async function handleApi(req, res, pathname) {
       });
     }
 
+    // An empty sheet with the app's columns and dropdowns, to fill in with
+    // contacts that are not saved yet and upload back.
+    if (req.method === "GET" && pathname === "/api/contacts/import-template.xlsx") {
+      const organisation = db.organisations.find((o) => o.id === user.organisationId);
+      const xlsx = buildBulkUpdateWorkbook([IMPORT_TEMPLATE_COLUMNS], contactChoicesFor(organisation), 1000, ["Mobile Number", ...IMPORT_ONLY_FIELDS.map((spec) => spec.column)]);
+      return send(res, 200, xlsx, {
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": `attachment; filename="Card2Leads - new contacts template.xlsx"`
+      });
+    }
+
     // Two steps on purpose: the first call reports what the sheet would change
     // and writes nothing, and only a second call carrying apply:true writes it.
     // Nobody should discover what a spreadsheet did to six hundred contacts
@@ -9886,8 +9869,12 @@ async function handleApi(req, res, pathname) {
       } catch (err) {
         return error(res, 400, err.message);
       }
+      if (plan.additions.length > MAX_IMPORT_ROWS) {
+        return error(res, 400, `That sheet has ${plan.additions.length} new contacts. Upload at most ${MAX_IMPORT_ROWS} at a time - split it into parts.`);
+      }
       const summary = {
         willUpdate: plan.updates.length,
+        willAdd: plan.additions.length,
         unchanged: plan.unchanged,
         notFound: plan.notFound.length,
         rejected: plan.problems.length,
@@ -9895,13 +9882,18 @@ async function handleApi(req, res, pathname) {
         // Enough rows to show what is about to happen without sending a
         // thousand of them to the browser.
         preview: plan.updates.slice(0, 50),
+        addPreview: plan.additions.slice(0, 50).map(({ row, name, companyName, mobileNumber }) => ({ row, name, companyName, mobileNumber })),
         problems: [...plan.notFound, ...plan.problems].slice(0, 50)
       };
       if (!body.apply) return send(res, 200, { applied: false, ...summary });
       const updated = applyBulkContactUpdate(db, user, plan);
-      audit(db, user, "contacts.bulk_updated_from_sheet", "contact", "", { count: updated, columns: plan.columns });
+      // New rows are added only when asked: an older page that knows nothing
+      // about adding sends just apply, and keeps doing exactly what it did.
+      const added = body.addNew ? applyBulkContactImport(db, user, plan, body.collectionId) : 0;
+      if (updated) audit(db, user, "contacts.bulk_updated_from_sheet", "contact", "", { count: updated, columns: plan.columns });
+      if (added) audit(db, user, "contacts.imported_from_sheet", "contact", "", { count: added });
       await saveDb(db);
-      return send(res, 200, { applied: true, updated, ...summary });
+      return send(res, 200, { applied: true, updated, added, ...summary });
     }
 
     if (req.method === "GET" && pathname === "/api/export.xlsx") {
@@ -12171,7 +12163,7 @@ const BULK_UPDATE_RENAME_FIELDS = BULK_UPDATE_FIELDS.filter((spec) => spec.renam
 // tab downloads, so what comes back has every column it went out with. The only
 // thing added here is a dropdown on each column that can be sent back, and a
 // second sheet holding their options.
-function buildBulkUpdateWorkbook(rows, choices) {
+function buildBulkUpdateWorkbook(rows, choices, minRows = 0, extraEditableColumns = []) {
   const headers = rows[0] || [];
 
   // Columns are found by their heading rather than by position, so the export
@@ -12195,7 +12187,9 @@ function buildBulkUpdateWorkbook(rows, choices) {
     optionRows.push(optionColumns.map(({ options }) => options[r] || ""));
   }
 
-  const lastDataRow = Math.max(2, rows.length);
+  // A blank template has no rows yet, so its dropdowns reach down far enough
+  // for the rows that will be typed in.
+  const lastDataRow = Math.max(2, rows.length, minRows);
   const validations = optionColumns.map(({ sheetColumn, options }, i) => {
     const letter = columnName(sheetColumn);
     const optionLetter = columnName(i + 1);
@@ -12214,7 +12208,9 @@ function buildBulkUpdateWorkbook(rows, choices) {
     "xl/styles.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><sz val="11"/><color rgb="FF808080"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF1EFFA"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf><xf numFmtId="0" fontId="2" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs></styleSheet>`,
     "xl/worksheets/sheet1.xml": bulkUpdateSheetXml(rows, validations, optionColumns.map((c) => c.sheetColumn).concat(
       // The free-text ones have no dropdown but are still filled in.
-      BULK_UPDATE_FIELDS.filter((spec) => !spec.choice && !spec.rating).map((spec) => headers.indexOf(spec.column) + 1).filter((n) => n > 0)
+      BULK_UPDATE_FIELDS.filter((spec) => !spec.choice && !spec.rating).map((spec) => headers.indexOf(spec.column) + 1).filter((n) => n > 0),
+      // The template also tints what is read for a new contact only.
+      extraEditableColumns.map((column) => headers.indexOf(column) + 1).filter((n) => n > 0)
     )),
     "xl/worksheets/sheet2.xml": bulkOptionsSheetXml(optionRows)
   };
@@ -12338,8 +12334,41 @@ function parseSheetRows(xml, shared) {
   return rows.map((row) => Array.from(row || [], (cell) => String(cell ?? "")));
 }
 
+// A CSV file as rows of strings: quoted cells, doubled quotes, commas and line
+// breaks inside quotes, CRLF, and the byte-order mark Excel writes.
+function parseCsvRows(text) {
+  const source = String(text || "").replace(/^﻿/, "");
+  // Excel in some locales saves "CSV" with semicolons.
+  const firstLine = source.split(/\r?\n/, 1)[0] || "";
+  const delimiter = (firstLine.match(/;/g) || []).length > (firstLine.match(/,/g) || []).length ? ";" : ",";
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quoted) {
+      if (ch === '"' && source[i + 1] === '"') { cell += '"'; i += 1; }
+      else if (ch === '"') quoted = false;
+      else cell += ch;
+    } else if (ch === '"' && cell === "") quoted = true;
+    else if (ch === delimiter) { row.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && source[i + 1] === "\n") i += 1;
+      row.push(cell); rows.push(row); row = []; cell = "";
+    } else cell += ch;
+  }
+  if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
 // The first worksheet of the workbook, as rows of strings.
 function readWorkbookRows(buffer) {
+  // An .xlsx is a zip ("PK"). The old binary .xls is not readable here.
+  if (buffer.length >= 4 && buffer.readUInt32BE(0) === 0xD0CF11E0) {
+    throw new Error("That is an old Excel 97-2003 (.xls) file. In Excel choose File > Save As > Excel Workbook (.xlsx), or CSV, and upload that.");
+  }
+  if (!(buffer[0] === 0x50 && buffer[1] === 0x4B)) return parseCsvRows(buffer.toString("utf8"));
   const entries = unzipEntries(buffer);
   const workbook = entries.get("xl/workbook.xml");
   const rels = entries.get("xl/_rels/workbook.xml.rels");
@@ -12358,6 +12387,101 @@ function readWorkbookRows(buffer) {
   return parseSheetRows(sheet, shared);
 }
 
+// ---- Adding new contacts from a spreadsheet ----
+
+const EXCEL_IMPORT_TAG = "Excel Import";
+const MAX_IMPORT_ROWS = 5000;
+
+// The blank template has exactly the columns of the Excel download, so one
+// layout serves both ways: a filled-in template and a downloaded export can
+// both be uploaded.
+const IMPORT_TEMPLATE_COLUMNS = [...EXPORT_COLUMNS];
+
+// Columns read only for a new contact. On a saved contact they are left to the
+// app (the export composes Remarks, and fills WhatsApp from the mobile), but a
+// new row has nothing else to lose, so whatever was typed in is kept. Columns
+// the app works out itself - saved names, country and state codes, business
+// code, scan date, voice note, message sent, created - are not read.
+const IMPORT_ONLY_FIELDS = [
+  { column: "WhatsApp Number", field: "whatsappNumber" },
+  { column: "Secondary Name", field: "secondaryName" },
+  { column: "Tertiary Name", field: "tertiaryName" },
+  { column: "Tertiary Mobile Number", field: "tertiaryMobileNumber" },
+  { column: "Designation (Original Script)", field: "designationNative" },
+  { column: "City (Original Script)", field: "cityNative" },
+  { column: "State (Original Script)", field: "stateNative" },
+  { column: "Card Script", field: "cardScript" },
+  { column: "Event Name", field: "exhibitionName" },
+  { column: "Interest", field: "interest" },
+  { column: "Budget", field: "budget" },
+  { column: "Follow-up Date", field: "followUpDate", date: true },
+  { column: "Special Requirement", field: "specialRequirement" },
+  { column: "Remarks", field: "notes" },
+  { column: "Assigned To", field: "assignedToName" }
+];
+
+// People bring their own sheets, headed "Phone" or "Company" or "Email ID".
+// Those are read as the app's own column when the sheet does not have it.
+const IMPORT_HEADER_ALIASES = {
+  "mobile number": ["mobile", "mobile no", "mobile no.", "mobile #", "phone", "phone number", "phone no", "phone no.", "contact number", "contact no", "contact no.", "cell", "cell number", "whatsapp", "whatsapp number", "number"],
+  "name": ["contact name", "full name", "person", "contact person", "customer name", "client name"],
+  "company name": ["company", "business", "business name", "firm", "firm name", "organisation", "organization", "shop name", "store name"],
+  "email address": ["email", "e-mail", "email id", "e-mail id", "mail", "mail id"],
+  "designation": ["title", "job title", "position", "role"],
+  "city": ["town"],
+  "postal code": ["pincode", "pin code", "pin", "zip", "zip code", "postcode"],
+  "website": ["web", "web site", "url", "site"],
+  "gst number": ["gst", "gstin", "gst no", "gst no."]
+};
+
+// A date typed into a sheet, as YYYY-MM-DD. Excel stores a date cell as a day
+// count (46000 is 9 Dec 2025); people in India type 15/01/2027. Anything else
+// is kept as typed rather than guessed at.
+function importDate(text) {
+  const value = String(text || "").trim();
+  if (/^\d{5}(\.\d+)?$/.test(value)) {
+    return new Date(Date.UTC(1899, 11, 30) + Math.floor(Number(value)) * 86400000).toISOString().slice(0, 10);
+  }
+  const dmy = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(value);
+  if (dmy) {
+    const iso = `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+    const parsed = new Date(`${iso}T00:00:00Z`);
+    if (!Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(iso)) return iso;
+  }
+  return dateColumn(value) || value;
+}
+
+function importHeaders(headerRow) {
+  const header = (headerRow || []).map((cell) => cleanText(cell).toLowerCase());
+  for (const [canonical, aliases] of Object.entries(IMPORT_HEADER_ALIASES)) {
+    if (header.includes(canonical)) continue;
+    const at = header.findIndex((cell) => aliases.includes(cell));
+    if (at >= 0) header[at] = canonical;
+  }
+  return header;
+}
+
+// The fields of a new contact from one row, or a reason it cannot be added.
+// Null when the row carries nothing to add at all.
+function importRowFields(row, present, mobileIndex, importOnly = []) {
+  const fields = {};
+  for (const { spec, index } of [...present, ...importOnly]) {
+    const text = cleanText(row[index]);
+    if (!text) continue;
+    if (spec.multi) fields[spec.field] = toChoiceList(text);
+    else if (spec.rating) fields[spec.field] = normalizeCustomerRating(text);
+    else if (spec.date) fields[spec.field] = importDate(text);
+    else fields[spec.field] = text;
+  }
+  const mobile = mobileIndex >= 0 ? cleanText(row[mobileIndex]) : "";
+  if (mobile) fields.mobileNumber = mobile;
+  if (!Object.keys(fields).length) return null;
+  // The same three Quick add asks for.
+  const missing = [!fields.name && "Name", !fields.companyName && "Company Name", !fields.mobileNumber && "Mobile Number"].filter(Boolean);
+  if (missing.length) return { problem: `A new contact needs ${missing.join(", ").replace(/, ([^,]*)$/, " and $1")} filled in.` };
+  return { fields };
+}
+
 // ---- Working out what the sheet would change ----
 
 // Reads the sheet against the saved contacts and reports what it would do,
@@ -12367,7 +12491,7 @@ function planBulkContactUpdate(db, user, buffer, choices) {
   const rows = readWorkbookRows(buffer);
   if (!rows.length) throw new Error("That spreadsheet is empty.");
 
-  const header = rows[0].map((cell) => cleanText(cell).toLowerCase());
+  const header = importHeaders(rows[0]);
   const columnFor = (label) => header.indexOf(label.toLowerCase());
   // The ordinary Excel export carries every column this reads except the
   // contact id, so the mobile number stands in as the key for it. That matters
@@ -12379,7 +12503,7 @@ function planBulkContactUpdate(db, user, buffer, choices) {
   const companyIndex = columnFor("Company Name");
   const matchIndex = keyIndex >= 0 ? keyIndex : mobileIndex;
   if (matchIndex < 0) {
-    throw new Error(`This sheet needs a "${BULK_UPDATE_KEY_COLUMN}" or a "Mobile Number" column to tell which contact each row is. Download your contacts again and fill that copy in.`);
+    throw new Error(`This spreadsheet needs a "Mobile Number" column (or "Phone", "Mobile", "Contact Number") to tell which contact each row is. Download the blank template, or your contacts, and fill that copy in.`);
   }
   const present = BULK_UPDATE_FIELDS
     .map((spec) => ({ spec, index: columnFor(spec.column) }))
@@ -12427,8 +12551,12 @@ function planBulkContactUpdate(db, user, buffer, choices) {
     else byNameCompany.set(nameKey, contact);
   }
 
-  const plan = { updates: [], unchanged: 0, notFound: [], problems: [], blankRows: 0, columns: present.map((entry) => entry.spec.column) };
+  const importOnly = IMPORT_ONLY_FIELDS
+    .map((spec) => ({ spec, index: columnFor(spec.column) }))
+    .filter((entry) => entry.index >= 0);
+  const plan = { updates: [], additions: [], unchanged: 0, notFound: [], problems: [], blankRows: 0, columns: present.map((entry) => entry.spec.column) };
   const seen = new Map();
+  const newRowFor = new Map();
   for (let r = 1; r < rows.length; r += 1) {
     const row = rows[r];
     if (!row || !row.some((cell) => cleanText(cell))) { plan.blankRows += 1; continue; }
@@ -12455,11 +12583,27 @@ function planBulkContactUpdate(db, user, buffer, choices) {
       if (nameKey) contact = byNameCompany.get(nameKey) || null;
     }
     if (!contact) {
-      plan.notFound.push({
-        row: r + 1,
-        key: key || cleanText(nameIndex >= 0 ? row[nameIndex] : "") || "(blank)",
-        reason: "No saved contact matches this row by number, name or company."
-      });
+      // Somebody not saved yet: a candidate for adding. A row carrying a
+      // Contact ID that no longer exists is a deleted contact, not a new one.
+      const fallbackKey = key || cleanText(nameIndex >= 0 ? row[nameIndex] : "") || "(blank)";
+      const staleId = keyIndex >= 0 && cleanText(row[keyIndex]);
+      const addition = staleId ? null : importRowFields(row, present, mobileIndex, importOnly);
+      if (!addition) {
+        plan.notFound.push({ row: r + 1, key: fallbackKey, reason: staleId ? "This contact has been deleted, so the row was left alone." : "No saved contact matches this row by number, name or company." });
+        continue;
+      }
+      if (addition.problem) {
+        plan.notFound.push({ row: r + 1, key: fallbackKey, reason: addition.problem });
+        continue;
+      }
+      // The same new person twice in one sheet is added once.
+      const repeatKey = mobileKeysFor(addition.fields.mobileNumber).pop() || String(addition.fields.emailAddress || "").toLowerCase();
+      if (repeatKey && newRowFor.has(repeatKey)) {
+        plan.problems.push({ row: r + 1, key: fallbackKey, reason: `This person is already on row ${newRowFor.get(repeatKey)}, so this row was left alone.` });
+        continue;
+      }
+      if (repeatKey) newRowFor.set(repeatKey, r + 1);
+      plan.additions.push({ row: r + 1, name: addition.fields.name || "", companyName: addition.fields.companyName || "", mobileNumber: addition.fields.mobileNumber || "", fields: addition.fields });
       continue;
     }
     // Two rows for one contact is ambiguous - a copied row, usually. Letting
@@ -12509,6 +12653,65 @@ function planBulkContactUpdate(db, user, buffer, choices) {
     plan.updates.push({ row: r + 1, contactId: contact.id, name: contact.name || "", changes, before });
   }
   return plan;
+}
+
+// A contact that was typed in rather than scanned: Quick add, or a row of an
+// uploaded spreadsheet. No card, no scan credit, already reviewed.
+function newTypedInContact(user, fields, collection, { source, tag, duplicate = false }) {
+  const cleaned = cleanContactFields(fields);
+  // The tag is what makes these findable later, and is added rather than
+  // replacing whatever tags were typed in.
+  const tags = [...new Set([...String(cleaned.tags || "").split(",").map((t) => t.trim()).filter(Boolean), tag].filter(Boolean))].join(", ");
+  const contact = {
+    id: id("con"),
+    organisationId: user.organisationId,
+    ownerId: user.id,
+    collectionId: collection ? collection.id : null,
+    sourceCardId: null,
+    source,
+    uploadedBy: user.name,
+    createdBy: user.id,
+    updatedBy: user.id,
+    createdAt: now(),
+    updatedAt: now(),
+    deletedAt: null,
+    reviewStatus: "Reviewed",
+    duplicateStatus: duplicate ? "kept_both" : "none",
+    needsReview: false,
+    reviewReasons: "",
+    googleSheetsSyncStatus: collection && collection.destinationType === "google" ? "pending" : "not_configured",
+    extractionConfidence: 0,
+    cardImageReference: "",
+    normalizedMobileNumber: normalizeMobile(cleaned.mobileNumber),
+    ...cleaned,
+    tags,
+    exhibitionName: cleaned.exhibitionName || (collection ? collection.exhibitionName || collection.name || "" : ""),
+    exhibitionDate: cleaned.exhibitionDate || (collection ? collection.exhibitionDate || "" : ""),
+    eventType: cleaned.eventType || MANUAL_CONTACT_EVENT_TYPE,
+    leadSource: cleaned.leadSource || MANUAL_CONTACT_EVENT_TYPE
+  };
+  applyDerivedContactFields(contact);
+  return contact;
+}
+
+// Rows of an uploaded sheet that matched no saved contact, added as new ones.
+// Only what the user saw in the preview and confirmed is written.
+function applyBulkContactImport(db, user, plan, collectionId) {
+  if (!plan.additions.length) return 0;
+  const collection = collectionForUser(db, user, collectionId);
+  // "Assigned To" names a team member; a name that is not on the team is left
+  // unassigned rather than inventing a member.
+  const organisation = (db.organisations || []).find((o) => o.id === user.organisationId);
+  const members = organisation ? teamMembers(organisation) : [];
+  const created = plan.additions.map((addition) => {
+    const { assignedToName, ...fields } = addition.fields;
+    const contact = newTypedInContact(user, fields, collection, { source: "Imported from Excel", tag: EXCEL_IMPORT_TAG });
+    const member = assignedToName && members.find((m) => String(m.name || "").trim().toLowerCase() === assignedToName.trim().toLowerCase());
+    if (member) { contact.assignedToId = member.id; contact.assignedToName = member.name; }
+    return contact;
+  });
+  db.contacts.unshift(...created.reverse());
+  return created.length;
 }
 
 function applyBulkContactUpdate(db, user, plan) {
@@ -12649,6 +12852,12 @@ module.exports = {
   whatsappSetupChecklist,
   transcribeAudio,
   transcriptInWrongScript,
+  planBulkContactUpdate,
+  applyBulkContactUpdate,
+  applyBulkContactImport,
+  buildBulkUpdateWorkbook,
+  IMPORT_TEMPLATE_COLUMNS,
+  EXPORT_COLUMNS_FOR_TEST: EXPORT_COLUMNS,
   // Enough for a one-off maintenance script to open the same database the
   // server uses, change something and write it back, without a second copy of
   // the data layer that could drift from this one.
