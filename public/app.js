@@ -266,6 +266,37 @@ function bulkUpdateWasOpen() {
   }
 }
 
+// Opened from the phone app's Excel upload. Kept for the tab, because the
+// Android file picker can reload the page and the address loses its flag.
+const BULK_UPDATE_FROM_APP_KEY = "card2leads.bulkUpdateFromApp";
+const APP_SCHEME = "easysave";
+
+function rememberFromApp() {
+  try { sessionStorage.setItem(BULK_UPDATE_FROM_APP_KEY, "1"); } catch { /* storage blocked */ }
+}
+
+function cameFromApp() {
+  try { return sessionStorage.getItem(BULK_UPDATE_FROM_APP_KEY) === "1"; } catch { return false; }
+}
+
+// Back to the app's Contacts tab, carrying how the upload went so the app can
+// say it. On Android an intent link opens the app that owns the scheme.
+function appReturnHref(result) {
+  const params = new URLSearchParams(result);
+  const path = `contacts?${params.toString()}`;
+  return /android/i.test(navigator.userAgent)
+    ? `intent://${path}#Intent;scheme=${APP_SCHEME};end`
+    : `${APP_SCHEME}://${path}`;
+}
+
+function returnToApp(result) {
+  try {
+    sessionStorage.removeItem(BULK_UPDATE_FROM_APP_KEY);
+    sessionStorage.removeItem(BULK_UPDATE_OPEN_KEY);
+  } catch { /* storage blocked */ }
+  window.location.href = appReturnHref(result);
+}
+
 async function api(path, options = {}) {
   const method = String(options.method || "GET").toUpperCase();
   const headers = options.body instanceof FormData ? {} : { "Content-Type": "application/json" };
@@ -328,6 +359,8 @@ async function init() {
   // gone stale the dialog cannot be opened on trust, so say that plainly
   // instead of leaving someone on the contacts list wondering.
   const bulkUpdateExpired = bulkUpdateParam === "expired";
+  // Only the app's sign-in link carries this flag.
+  if (bulkUpdateParam === "1" || bulkUpdateExpired) rememberFromApp();
   const authNotice = url.searchParams.get("auth");
   if (authNotice === "verify_failed" || authNotice === "google_failed") state.authOpen = true;
   if (authNotice === "verified") state.authInfo = "Email verified. You are signed in. Complete the workspace setup to start scanning cards.";
@@ -2151,10 +2184,33 @@ function renderBulkUpdateBody(node, collectionId, useFilters) {
         <span class="upload-done-tick" aria-hidden="true">${tickGlyph()}</span>
         <h4>${[summary.added ? `${summary.added} contact${summary.added === 1 ? "" : "s"} added` : "", summary.updated || !summary.added ? `${summary.updated} contact${summary.updated === 1 ? "" : "s"} updated` : ""].filter(Boolean).join(", ")}</h4>
         <p class="muted">${escapeHtml(stateNow.fileName || "The sheet")} has been applied.</p>
-        ${summary.notFound ? `<p class="muted">${summary.notFound} row${summary.notFound === 1 ? "" : "s"} matched no saved contact and ${summary.notFound === 1 ? "was" : "were"} left alone.</p>` : ""}
-        <button type="button" class="primary" data-bulk-done>Done</button>
+        ${summary.notFound ? `<p class="muted">${summary.notFound} row${summary.notFound === 1 ? "" : "s"} could not be used and ${summary.notFound === 1 ? "was" : "were"} left alone.</p>` : ""}
+        ${cameFromApp() ? `<p class="muted">Taking you back to the app…</p>` : ""}
+        <button type="button" class="primary" data-bulk-done>${cameFromApp() ? "Back to the app" : "Done"}</button>
       </div>`;
-    body.querySelector("[data-bulk-done]")?.addEventListener("click", () => closeModal());
+    body.querySelector("[data-bulk-done]")?.addEventListener("click", () => {
+      if (cameFromApp()) returnToApp(bulkResultParams(summary));
+      else closeModal();
+    });
+    return;
+  }
+
+  if (stateNow.stage === "failed") {
+    body.innerHTML = `
+      <div class="upload-done upload-failed">
+        <h4>Not saved</h4>
+        <p>${escapeHtml(stateNow.failure || "The sheet could not be saved.")}</p>
+        <p class="muted">Nothing was changed.${cameFromApp() ? " Taking you back to the app…" : ""}</p>
+        <div class="upload-actions">
+          ${cameFromApp() ? `<button type="button" class="primary" data-bulk-back>Back to the app</button>` : ""}
+          <button type="button" class="secondary" data-bulk-retry>Try another file</button>
+        </div>
+      </div>`;
+    body.querySelector("[data-bulk-back]")?.addEventListener("click", () => returnToApp({ excel: "failed", message: stateNow.failure || "" }));
+    body.querySelector("[data-bulk-retry]")?.addEventListener("click", () => {
+      Object.assign(state.bulkUpdate, { stage: "choose", file: null, fileName: "", fileSize: 0, summary: null, failure: "" });
+      renderBulkUpdateBody(node, collectionId, useFilters);
+    });
     return;
   }
 
@@ -2339,11 +2395,29 @@ async function previewBulkUpdate(node, collectionId, useFilters) {
   }
 }
 
+function bulkResultParams(result) {
+  return { excel: "done", added: String(result.added || 0), updated: String(result.updated || 0), skipped: String((result.notFound || 0) + (result.rejected || 0)) };
+}
+
 async function applyBulkUpdate(node, collectionId, useFilters) {
   const button = node.querySelector("[data-bulk-apply]");
   if (button) { button.disabled = true; button.textContent = "Saving…"; }
+  let result;
   try {
-    const result = await sendBulkUpdate(true);
+    result = await sendBulkUpdate(true);
+  } catch (err) {
+    // The app is told too, so the person is not left in the browser.
+    state.bulkUpdate.stage = "failed";
+    state.bulkUpdate.failure = err.message || "Those changes could not be saved.";
+    renderBulkUpdateBody(node, collectionId, useFilters);
+    if (cameFromApp()) setTimeout(() => returnToApp({ excel: "failed", message: state.bulkUpdate.failure }), 1500);
+    return;
+  }
+  // Straight back to the app's Contacts tab, which says how it went. The
+  // screen below stays as the fallback, with a button, in case the browser
+  // will not hand over to the app on its own.
+  if (cameFromApp()) setTimeout(() => returnToApp(bulkResultParams(result)), 1200);
+  try {
     state.bulkUpdate.summary = result;
     state.bulkUpdate.stage = "done";
     renderBulkUpdateBody(node, collectionId, useFilters);
@@ -2353,9 +2427,9 @@ async function applyBulkUpdate(node, collectionId, useFilters) {
     await refreshAll();
     state.message = { text: `${[result.added ? `${result.added} added` : "", `${result.updated} updated`].filter(Boolean).join(", ")} from ${state.bulkUpdate.fileName || "the sheet"}.`, bad: false };
     renderBulkUpdateBody(node, collectionId, useFilters);
-  } catch (err) {
-    if (button) { button.disabled = false; button.textContent = "Try again"; }
-    setBulkUpdateStatus(node, err.message || "Those changes could not be saved.", true);
+  } catch {
+    // Saved already; only refreshing the list behind the dialog failed, and
+    // the next load shows the new contacts anyway.
   }
 }
 

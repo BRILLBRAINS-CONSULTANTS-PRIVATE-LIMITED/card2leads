@@ -8942,6 +8942,19 @@ strong {
 .upload-drop-icon { color: var(--accent-strong, #241c53); line-height: 0; }
 .upload-drop p { margin: 0; font-size: 12.5px; }
 .upload-drop .secondary-link { font-size: 13px; font-weight: 600; color: var(--accent-strong, #241c53); text-decoration: underline; }
+/* Every table on the site has a 920px minimum (the contacts list). These
+   preview tables live in a phone-width dialog: with that minimum the whole
+   dialog grew to 920px and the Submit button's label ended up off screen,
+   leaving a blank bar. They fit the dialog and wrap instead. */
+#bulkUpdateBody, .bulk-update-preview { min-width: 0; max-width: 100%; }
+.bulk-update-table { min-width: 0; table-layout: auto; }
+.bulk-update-table td { overflow-wrap: anywhere; }
+.bulk-update-preview .bulk-apply {
+  position: sticky; bottom: 0; width: 100%; min-height: 48px; font-size: 15px;
+  box-shadow: 0 -8px 16px var(--surface, #fff);
+}
+.upload-failed h4 { color: var(--danger, #b42318); }
+.upload-failed .upload-actions { display: grid; gap: 10px; width: 100%; }
 .bulk-add-toggle { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 6px; font-weight: 600; font-size: 13.5px; line-height: 1.35; cursor: pointer; }
 .bulk-add-toggle input { margin-top: 2px; width: 16px; height: 16px; flex: none; }
 
