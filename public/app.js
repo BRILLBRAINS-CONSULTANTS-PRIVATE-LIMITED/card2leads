@@ -4455,7 +4455,8 @@ function showVoiceNoteModal(targetType, targetIds, targetLabel) {
             <button type="button" class="voice-stop" id="voiceStopBtn" disabled><span class="stop-symbol" aria-hidden="true"></span> Stop recording</button>
           </div>
         </div>
-        <p class="voice-help">Speak naturally in Hindi, English, or Hinglish. Your exact transcript will be saved with the contact.</p>
+        <label class="voice-language">Recording language <select id="voiceLanguage" class="dictate-language" aria-label="Recording language">${DICTATION_LANGUAGES.map(([code, name]) => `<option value="${code}"${code === dictationLanguage() ? " selected" : ""}>${name}</option>`).join("")}</select></label>
+        <p class="voice-help">Pick Hindi for Hindi or Hinglish, English for English. Your exact transcript will be saved with the contact.</p>
         <audio id="voicePreview" class="hidden" controls></audio>
         <div id="voiceRecordedActions" class="voice-note-controls hidden">
           <button type="button" class="secondary" id="voiceRerecordBtn">Re-record</button>
@@ -4623,6 +4624,7 @@ function setupVoiceRecorder(node, targetType, targetIds, targetLabel) {
   const stopActiveRecording = () => {
     if (recorder && recorder.state !== "inactive") recorder.stop();
   };
+  node.querySelector("#voiceLanguage")?.addEventListener("change", (event) => localStorage.setItem(DICTATION_LANGUAGE_KEY, event.target.value));
 
   const transcribeRecording = async () => {
     if (!audioDataUrl || !audioBlob) return;
@@ -4638,7 +4640,10 @@ function setupVoiceRecorder(node, targetType, targetIds, targetLabel) {
           targetType,
           targetIds,
           audioDataUrl,
-          mimeType: audioBlob.type
+          mimeType: audioBlob.type,
+          // Without this the server assumed Hindi, so English came back in
+          // Devanagari. Same saved choice as the Speak buttons.
+          language: node.querySelector("#voiceLanguage")?.value || dictationLanguage()
         }
       });
       voiceNote = response.voiceNote;

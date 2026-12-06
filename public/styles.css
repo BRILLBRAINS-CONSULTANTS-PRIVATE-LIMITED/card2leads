@@ -1506,6 +1506,8 @@ label {
 .dictate-btn.recording { background: var(--danger); color: #fff; }
 .dictate-btn[aria-disabled="true"] { opacity: 0.6; cursor: progress; }
 .dictate-language { font-size: 12px; padding: 1px 4px; height: auto; width: auto; }
+.voice-language { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin: 4px 0 0; }
+.voice-language .dictate-language { font-size: 13px; padding: 4px 8px; }
 .dictate-status { flex-basis: 100%; font-size: 12px; font-weight: 500; color: var(--muted); }
 .dictate-status.bad { color: var(--danger); }
 

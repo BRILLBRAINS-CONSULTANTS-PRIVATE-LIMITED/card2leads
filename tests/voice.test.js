@@ -13,7 +13,8 @@ function mockFetch(handlers) {
   global.fetch = async (url, options) => {
     const kind = String(url).includes("/audio/transcriptions") ? "stt" : "chat";
     const prompt = kind === "stt" ? options.body.get("prompt") : null;
-    calls.push({ kind, prompt });
+    const language = kind === "stt" ? options.body.get("language") : null;
+    calls.push({ kind, prompt, language });
     const body = handlers[kind](calls.filter((c) => c.kind === kind).length, prompt);
     return { ok: true, json: async () => body };
   };
@@ -64,5 +65,55 @@ test("a Devanagari first answer makes no extra calls", async () => {
     assert.equal(mock.calls.length, 1);
   } finally {
     mock.restore();
+  }
+});
+
+const ENGLISH = "Customer wants a gold necklace, budget 2 lakh, follow up next Monday";
+
+test("each choice is sent to the model as that language", async () => {
+  const { transcribeAudio } = require("../server.js");
+  for (const [choice, iso, text] of [["hi-IN", "hi", HINDI], ["en-IN", "en", ENGLISH]]) {
+    for (const mime of ["audio/m4a", "audio/webm"]) {
+      const mock = mockFetch({ stt: () => ({ text }), chat: () => ({}) });
+      try {
+        const result = await transcribeAudio(Buffer.alloc(4000), mime, choice);
+        assert.equal(result.transcript, text, `${choice} ${mime}`);
+        assert.equal(mock.calls[0].language, iso, `${choice} ${mime}`);
+        assert.equal(mock.calls.length, 1, `${choice} ${mime}: no extra calls`);
+      } finally {
+        mock.restore();
+      }
+    }
+  }
+});
+
+test("English that comes back in Urdu script is asked again in English", async () => {
+  const { transcribeAudio } = require("../server.js");
+  const mock = mockFetch({ stt: (n) => ({ text: n === 1 ? URDU : ENGLISH }), chat: () => ({}) });
+  try {
+    const result = await transcribeAudio(Buffer.alloc(4000), "audio/m4a", "en-IN");
+    assert.equal(result.transcript, ENGLISH);
+    assert.equal(mock.calls.filter((c) => c.kind === "stt").length, 2);
+    assert.equal(mock.calls[1].language, "en");
+  } finally {
+    mock.restore();
+  }
+});
+
+test("Hinglish spoken with English chosen stays in English letters", async () => {
+  const { transcriptInWrongScript } = require("../server.js");
+  assert.equal(transcriptInWrongScript("Mujhe gold ka haar chahiye, budget do lakh", "en"), false);
+});
+
+test("an old app still sending another language, or none, still transcribes", async () => {
+  const { transcribeAudio } = require("../server.js");
+  for (const choice of ["ta-IN", "", undefined, "xx"]) {
+    const mock = mockFetch({ stt: () => ({ text: HINDI }), chat: () => ({}) });
+    try {
+      const result = await transcribeAudio(Buffer.alloc(4000), "audio/m4a", choice);
+      assert.equal(result.transcript, HINDI, String(choice));
+    } finally {
+      mock.restore();
+    }
   }
 });
