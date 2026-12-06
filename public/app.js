@@ -4849,7 +4849,9 @@ function blobToDataUrl(blob) {
 // ---- Dictation: a "Speak" button beside a field ---------------------------
 // Click Speak, talk, click Stop: what was said is added to the end of the
 // field. The audio is only used to make the text; the server keeps nothing.
-const DICTATION_LANGUAGES = [["hi-IN", "Hindi"], ["en-IN", "English"], ["ta-IN", "Tamil"], ["te-IN", "Telugu"], ["mr-IN", "Marathi"], ["gu-IN", "Gujarati"], ["bn-IN", "Bengali"], ["kn-IN", "Kannada"]];
+// Hindi and English only for now (same as the phone app). A saved choice
+// that is no longer offered falls back to Hindi.
+const DICTATION_LANGUAGES = [["hi-IN", "Hindi"], ["en-IN", "English"]];
 const DICTATION_LANGUAGE_KEY = "card2leads.dictationLanguage";
 // Loudest sample below this for the whole recording means the microphone gave
 // silence - usually a call or another app holding it.
