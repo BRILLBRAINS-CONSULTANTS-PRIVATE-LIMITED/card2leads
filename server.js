@@ -953,11 +953,95 @@ function rowSignatures(db) {
   return sigs;
 }
 
-function readDb() {
-  const copy = JSON.parse(JSON.stringify(dbCache));
-  // Enumerable so a `{ ...db }` spread keeps it; JSON and Object.keys ignore symbols.
+// Workspace-sized copies.
+//
+// Copying every workspace's rows for every request made each request cost
+// more as the whole customer base grew (a full copy of 10,000 contacts took
+// about a second, all of it on the one thread every request shares). A request
+// signed in to one workspace only ever works on that workspace's rows, so
+// readDb(organisationId) copies just those, plus the small shared tables
+// (organisations, users, sessions) that sign-in and plan checks read.
+// Saving such a copy merges and writes that workspace's rows only; every
+// other workspace's rows are kept exactly as they are (see commitScopedDb).
+//
+// The base kept with a copy is the committed signature table itself, not a
+// copy of it: saves never change those maps in place (a table that changes
+// gets a new map), so it still describes the moment the copy was made.
+const SCOPED_TABLES = new Set([
+  "collections", "uploadBatches", "cards", "contacts", "voiceNotes",
+  "googleConnections", "sheetConfigurations", "syncRecords", "auditLogs"
+]);
+const DB_SCOPE = Symbol("dbScope");
+// A scope no workspace has: the shared tables only. For requests that are not
+// signed in to a workspace, which never need any workspace's rows.
+const NO_WORKSPACE = "\u0000no-workspace";
+
+// Sync records carry no workspace of their own; they belong to their contact's.
+function scopeFilter(source, organisationId) {
+  const contactIds = new Set();
+  for (const contact of source.contacts || []) {
+    if (contact && contact.organisationId === organisationId) contactIds.add(contact.id);
+  }
+  return (key, row) => Boolean(row) && (key === "syncRecords" ? contactIds.has(row.contactId) : row.organisationId === organisationId);
+}
+
+function readDb(organisationId) {
+  if (organisationId === undefined || organisationId === null) {
+    const copy = JSON.parse(JSON.stringify(dbCache));
+    // Enumerable so a `{ ...db }` spread keeps it; JSON and Object.keys ignore symbols.
+    copy[DB_BASE] = committedRowSigs;
+    return copy;
+  }
+  const source = normalizeDb(dbCache || {});
+  const inScope = scopeFilter(source, organisationId);
+  const copy = {};
+  for (const key of DB_TABLES) {
+    const rows = SCOPED_TABLES.has(key) ? source[key].filter((row) => inScope(key, row)) : source[key];
+    copy[key] = JSON.parse(JSON.stringify(rows));
+  }
   copy[DB_BASE] = committedRowSigs;
+  copy[DB_SCOPE] = organisationId;
   return copy;
+}
+
+// The workspace a request's copy is made for. Signed-in requests get their own
+// workspace. The OAuth-return, payment and hand-off routes keep the full copy:
+// they can act for a user other than the one in the cookie. Sign-in routes
+// read only the shared tables (and add audit rows, which a save keeps), and the
+// WhatsApp webhook reads none, so those, like requests with no signed-in user,
+// get the shared tables only.
+const FULL_DATA_ROUTES = new Set([
+  "/api/google/callback", "/api/contacts/bulk-update-web", "/api/billing/checkout",
+  "/api/deeplink-test", "/api/webhooks/razorpay"
+]);
+function requestDataScope(req, pathname) {
+  if (FULL_DATA_ROUTES.has(pathname)) return undefined;
+  if (pathname === "/api/webhooks/whatsapp" || pathname.startsWith("/api/auth/")) return NO_WORKSPACE;
+  const sessionId = verifySessionCookie(parseCookies(req).session);
+  if (!sessionId || !dbCache) return NO_WORKSPACE;
+  const session = (dbCache.sessions || []).find((item) => item.id === sessionId);
+  const user = session && (dbCache.users || []).find((item) => item.id === session.userId);
+  // The real checks (expiry, status, suspended workspace) still run on the copy.
+  return user && user.organisationId ? user.organisationId : NO_WORKSPACE;
+}
+
+// Puts a workspace's merged rows back into the full table. Every row already
+// there keeps its place (with this save's version of it); rows this save
+// deleted drop out; rows it added go first in newest-first tables and last in
+// the others, as they would in a full save. Other workspaces' rows are not
+// moved.
+function spliceScopedRows(currentRows, isSlot, merged, newestFirst) {
+  const mergedById = new Map();
+  for (const row of merged) if (row && row.id) mergedById.set(row.id, row);
+  const placed = new Set();
+  const out = [];
+  for (const row of currentRows) {
+    if (!isSlot(row)) { out.push(row); continue; }
+    const kept = row && row.id ? mergedById.get(row.id) : undefined;
+    if (kept && !placed.has(row.id)) { out.push(kept); placed.add(row.id); }
+  }
+  const added = merged.filter((row) => !row || !row.id || !placed.has(row.id));
+  return newestFirst ? [...added, ...out] : [...out, ...added];
 }
 
 function saveDb(db) {
@@ -983,9 +1067,98 @@ function mergeTable(key, mineRows, mineSigs, baseSigs, currentRows) {
   return NEWEST_FIRST_TABLES.has(key) ? [...addedElsewhere, ...merged] : [...merged, ...addedElsewhere];
 }
 
+// Saves a workspace-sized copy (readDb(organisationId)). The same row-by-row
+// merge as a full save, applied to that workspace's rows only: rows this
+// request added, changed or deleted win; rows another request changed or added
+// since are kept; every other workspace's rows are left untouched and keep
+// their place. Only that workspace's rows are signed, checked and written, so
+// the cost of a save follows the workspace's size, not the whole database's.
+async function commitScopedDb(db, base, organisationId) {
+  const mine = normalizeDb(db);
+  const mineSigs = rowSignatures(mine);
+  const current = normalizeDb(dbCache || {});
+  const inScopeNow = scopeFilter(current, organisationId);
+  const mineContactIds = new Set(mine.contacts.map((row) => row.id));
+  const next = {};
+  const view = {};
+  const slotRowsByKey = {};
+  for (const key of DB_TABLES) {
+    if (!SCOPED_TABLES.has(key)) {
+      next[key] = mergeTable(key, mine[key], mineSigs[key], base[key], current[key]);
+      view[key] = next[key];
+      continue;
+    }
+    const mineIds = new Set(mine[key].map((row) => row.id));
+    const isSlot = (row) => Boolean(row) && (mineIds.has(row.id) || inScopeNow(key, row)
+      || (key === "syncRecords" && mineContactIds.has(row.contactId)));
+    const slotRows = current[key].filter(isSlot);
+    const merged = mergeTable(key, mine[key], mineSigs[key], base[key], slotRows);
+    next[key] = spliceScopedRows(current[key], isSlot, merged, NEWEST_FIRST_TABLES.has(key));
+    view[key] = merged;
+    slotRowsByKey[key] = slotRows;
+  }
+  // Same rules as a full save, over this workspace's rows: the merged rows are
+  // the same objects as in `next`, so codes given here are saved below.
+  syncBusinessCodes(view);
+  validateTenantIntegrity(view);
+
+  const nextSigs = {};
+  const changes = normalizeDb({});
+  const deletions = new Map();
+  let count = 0;
+  for (const key of DB_TABLES) {
+    const previous = committedRowSigs[key] || new Map();
+    if (!SCOPED_TABLES.has(key)) {
+      const sigs = new Map();
+      for (const row of next[key]) if (row && row.id) sigs.set(row.id, JSON.stringify(row));
+      nextSigs[key] = sigs;
+      changes[key] = next[key].filter((row) => !row.id || previous.get(row.id) !== sigs.get(row.id));
+      count += changes[key].length;
+      const gone = [...previous.keys()].filter((rowId) => !sigs.has(rowId));
+      if (gone.length) deletions.set(key, gone);
+      count += gone.length;
+      continue;
+    }
+    const fresh = new Map();
+    const changed = [];
+    for (const row of view[key]) {
+      if (!row.id) { changed.push(row); continue; }
+      const sig = JSON.stringify(row);
+      if (previous.get(row.id) !== sig) { changed.push(row); fresh.set(row.id, sig); }
+    }
+    const keptIds = new Set(view[key].map((row) => row.id));
+    const gone = slotRowsByKey[key].map((row) => row.id).filter((rowId) => rowId && !keptIds.has(rowId) && previous.has(rowId));
+    if (fresh.size || gone.length) {
+      const sigs = new Map(previous);
+      for (const [rowId, sig] of fresh) sigs.set(rowId, sig);
+      for (const rowId of gone) sigs.delete(rowId);
+      nextSigs[key] = sigs;
+    } else {
+      nextSigs[key] = previous;
+    }
+    changes[key] = changed;
+    count += changed.length;
+    // Audit logs are append-only, and only the newest 500 are held in memory:
+    // never delete one because it is missing from the cache.
+    if (key !== "auditLogs" && gone.length) {
+      deletions.set(key, gone);
+      count += gone.length;
+    }
+  }
+  if (pgPool) {
+    if (count) await persistPostgresDb(changes, deletions);
+  } else {
+    fs.writeFileSync(DB_PATH, JSON.stringify(next, null, 2));
+  }
+  dbCache = next;
+  committedRowSigs = nextSigs;
+  db[DB_BASE] = mineSigs;
+}
+
 async function commitDb(db) {
   if (!committedRowSigs) committedRowSigs = rowSignatures(normalizeDb({}));
   const base = db[DB_BASE];
+  if (base && db[DB_SCOPE] !== undefined) return commitScopedDb(db, base, db[DB_SCOPE]);
   const mine = normalizeDb(db);
   const mineSigs = rowSignatures(mine);
   let next;
@@ -1893,7 +2066,9 @@ async function processQueueCycle() {
   queueProcessorRunning = true;
   let nextDelay = 20000;
   try {
-    const snapshot = readDb();
+    // A read-only look at the cache to see which cards wait and for whom: no
+    // copy of anyone's data. Each picked card is copied below.
+    const snapshot = normalizeDb(dbCache || {});
     const queuedCards = snapshot.cards
       .filter((c) => c.status === "queued" && !c.deletedAt)
       .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -1910,7 +2085,7 @@ async function processQueueCycle() {
       if (claimed >= usage.remaining) continue;
       orgUsageClaimed.set(organisation.id, claimed + 1);
       const collection = snapshot.collections.find((c) => c.id === card.collectionId) || { exhibitionName: "", exhibitionDate: "" };
-      toProcess.push({ card, collection });
+      toProcess.push({ card: JSON.parse(JSON.stringify(card)), collection: JSON.parse(JSON.stringify(collection)) });
     }
     if (!toProcess.length) {
       // Everything left in the queue belongs to an organisation that's
@@ -1947,158 +2122,181 @@ async function processQueueCycle() {
       }
     });
 
-    // Re-read the DB right before writing results, so this long-running
-    // cycle (AI calls can take several seconds) doesn't clobber changes made
-    // by other requests in the meantime — only the specific cards processed
-    // here are touched, applied against the freshest state available.
-    const db = readDb();
-    const cardsById = new Map(db.cards.map((c) => [c.id, c]));
-    const orgsById = new Map(db.organisations.map((o) => [o.id, o]));
-    const batchesById = new Map(db.uploadBatches.map((b) => [b.id, b]));
-    const touchedBatchIds = new Set();
-    const scanLogEntries = [];
+    // Results are written one workspace at a time, each on that workspace's
+    // own copy, so finishing a scan never copies or re-saves anyone else's
+    // data. A workspace whose save fails keeps its cards queued for the next
+    // cycle; the others are saved.
+    const applyQueueResults = async (organisationId, results) => {
+      // Re-read the DB right before writing results, so this long-running
+      // cycle (AI calls can take several seconds) doesn't clobber changes made
+      // by other requests in the meantime — only the specific cards processed
+      // here are touched, applied against the freshest state available.
+      const db = readDb(organisationId);
+      const cardsById = new Map(db.cards.map((c) => [c.id, c]));
+      const orgsById = new Map(db.organisations.map((o) => [o.id, o]));
+      const batchesById = new Map(db.uploadBatches.map((b) => [b.id, b]));
+      const touchedBatchIds = new Set();
+      const scanLogEntries = [];
 
-    for (const { cardId, extracted, billable } of results) {
-      const card = cardsById.get(cardId);
-      if (!card || card.status !== "queued") continue;
+      for (const { cardId, extracted, billable } of results) {
+        const card = cardsById.get(cardId);
+        if (!card || card.status !== "queued") continue;
 
-      // A voice note may already have been attached while this card sat in
-      // the queue (see applyVoiceFields) — preserve that instead of letting
-      // the freshly extracted record wipe it out.
-      const preservedFields = ["interest", "specialRequirement", "budget", "followUpDate",
-        "voiceTranscript", "voiceLanguage", "voiceNoteCreatedAt", "voiceNoteId", "voiceAudioUrl", "notes"];
-      const finalExtraction = { ...extracted };
-      if (card.extraction) {
-        for (const field of preservedFields) {
-          if (card.extraction[field]) finalExtraction[field] = card.extraction[field];
-        }
-      }
-
-      if (card.queuedDuplicateInBatchId) {
-        finalExtraction.warnings = finalExtraction.warnings || [];
-        finalExtraction.warnings.push("Duplicate image detected within this upload batch. Review before saving.");
-      } else if (card.queuedDuplicateImageId) {
-        finalExtraction.warnings = finalExtraction.warnings || [];
-        finalExtraction.warnings.push("This image appears to have been uploaded before. Review before saving.");
-      }
-
-      // Save readable extractions automatically. Empty or unreadable cards
-      // remain in Review so they never become confusing blank contacts.
-      let status = "completed";
-
-      card.extraction = finalExtraction;
-      card.status = status;
-      card.updatedAt = now();
-      delete card.queuedImageWarning;
-      delete card.queuedDuplicateInBatchId;
-      delete card.queuedDuplicateImageId;
-
-      const hasIdentity = REVIEW_KEEPS_SAVED_CARDS
-        ? Boolean(isValidMobile(finalExtraction.mobileNumber) || cleanText(finalExtraction.name) || cleanText(finalExtraction.companyName))
-        : Boolean(cleanText(finalExtraction.name) || cleanText(finalExtraction.companyName));
-      if (!hasIdentity) {
-        status = "requires_review";
-        card.status = "requires_review";
-        finalExtraction.warnings = [...(finalExtraction.warnings || []), REVIEW_KEEPS_SAVED_CARDS ? "Nothing could be read from this card. Retake it in better light, or fill the details in here." : "No name or company could be read. Retake a sharper photo or add the visible details before saving."];
-      } else {
-        // Contacts are owned by whoever uploaded the batch; the queue runs
-        // detached from any request, so there's no session user to fall back on.
-        const uploader = db.users.find((u) => u.id === batchesById.get(card.batchId)?.uploadedBy);
-        try {
-          if (!uploader) {
-            status = "requires_review";
-            card.status = "requires_review";
-            finalExtraction.warnings = [...(finalExtraction.warnings || []), "Could not identify who uploaded this card, so it needs to be saved manually."];
-          } else {
-            // A card that names more than one person fans out into a contact per
-            // person (same business/city/state/exhibition). This must run on the
-            // automatic-save path too, otherwise multi-person cards processed via
-            // the queue would collapse into a single contact.
-            const people = expandCardPeople(finalExtraction);
-            let anySaved = false;
-            let firstFailure = null;
-            for (const person of people) {
-              const saved = saveContactRecord(db, uploader, card, person, { mergeDuplicate: true });
-              if (saved.ok) anySaved = true;
-              else if (!firstFailure) firstFailure = saved;
-            }
-            if (anySaved) {
-              status = "saved";
-            } else {
-              status = "requires_review";
-              card.status = "requires_review";
-              finalExtraction.warnings = [...(finalExtraction.warnings || []), firstFailure?.message || "Automatic save failed."];
-            }
+        // A voice note may already have been attached while this card sat in
+        // the queue (see applyVoiceFields) — preserve that instead of letting
+        // the freshly extracted record wipe it out.
+        const preservedFields = ["interest", "specialRequirement", "budget", "followUpDate",
+          "voiceTranscript", "voiceLanguage", "voiceNoteCreatedAt", "voiceNoteId", "voiceAudioUrl", "notes"];
+        const finalExtraction = { ...extracted };
+        if (card.extraction) {
+          for (const field of preservedFields) {
+            if (card.extraction[field]) finalExtraction[field] = card.extraction[field];
           }
-        } catch (err) {
+        }
+
+        if (card.queuedDuplicateInBatchId) {
+          finalExtraction.warnings = finalExtraction.warnings || [];
+          finalExtraction.warnings.push("Duplicate image detected within this upload batch. Review before saving.");
+        } else if (card.queuedDuplicateImageId) {
+          finalExtraction.warnings = finalExtraction.warnings || [];
+          finalExtraction.warnings.push("This image appears to have been uploaded before. Review before saving.");
+        }
+
+        // Save readable extractions automatically. Empty or unreadable cards
+        // remain in Review so they never become confusing blank contacts.
+        let status = "completed";
+
+        card.extraction = finalExtraction;
+        card.status = status;
+        card.updatedAt = now();
+        delete card.queuedImageWarning;
+        delete card.queuedDuplicateInBatchId;
+        delete card.queuedDuplicateImageId;
+
+        const hasIdentity = REVIEW_KEEPS_SAVED_CARDS
+          ? Boolean(isValidMobile(finalExtraction.mobileNumber) || cleanText(finalExtraction.name) || cleanText(finalExtraction.companyName))
+          : Boolean(cleanText(finalExtraction.name) || cleanText(finalExtraction.companyName));
+        if (!hasIdentity) {
           status = "requires_review";
           card.status = "requires_review";
-          finalExtraction.warnings = [...(finalExtraction.warnings || []), `Automatic save failed: ${err.message}`];
-          console.error("[queue] auto-save failed:", err.message);
+          finalExtraction.warnings = [...(finalExtraction.warnings || []), REVIEW_KEEPS_SAVED_CARDS ? "Nothing could be read from this card. Retake it in better light, or fill the details in here." : "No name or company could be read. Retake a sharper photo or add the visible details before saving."];
+        } else {
+          // Contacts are owned by whoever uploaded the batch; the queue runs
+          // detached from any request, so there's no session user to fall back on.
+          const uploader = db.users.find((u) => u.id === batchesById.get(card.batchId)?.uploadedBy);
+          try {
+            if (!uploader) {
+              status = "requires_review";
+              card.status = "requires_review";
+              finalExtraction.warnings = [...(finalExtraction.warnings || []), "Could not identify who uploaded this card, so it needs to be saved manually."];
+            } else {
+              // A card that names more than one person fans out into a contact per
+              // person (same business/city/state/exhibition). This must run on the
+              // automatic-save path too, otherwise multi-person cards processed via
+              // the queue would collapse into a single contact.
+              const people = expandCardPeople(finalExtraction);
+              let anySaved = false;
+              let firstFailure = null;
+              for (const person of people) {
+                const saved = saveContactRecord(db, uploader, card, person, { mergeDuplicate: true });
+                if (saved.ok) anySaved = true;
+                else if (!firstFailure) firstFailure = saved;
+              }
+              if (anySaved) {
+                status = "saved";
+              } else {
+                status = "requires_review";
+                card.status = "requires_review";
+                finalExtraction.warnings = [...(finalExtraction.warnings || []), firstFailure?.message || "Automatic save failed."];
+              }
+            }
+          } catch (err) {
+            status = "requires_review";
+            card.status = "requires_review";
+            finalExtraction.warnings = [...(finalExtraction.warnings || []), `Automatic save failed: ${err.message}`];
+            console.error("[queue] auto-save failed:", err.message);
+          }
+        }
+
+        // Only count a scan credit when the OCR provider actually processed the
+        // card (billable). Poor-quality images and failed scans are routed to
+        // review without charging the client (D1: only successful scans count).
+        const organisation = orgsById.get(card.organisationId);
+        if (organisation && billable) {
+          // The ledger is the source of truth. Legacy counters are updated only
+          // for the local-JSON development fallback where PostgreSQL is absent.
+          if (!pgPool) {
+            organisation.scansUsed = Number(organisation.scansUsed || 0) + 1;
+            organisation.scanLimit = Number(organisation.scanLimit || PLAN_LIMITS[organisation.plan] || 0);
+            organisation.updatedAt = now();
+          }
+          const uploaderId = batchesById.get(card.batchId)?.uploadedBy || null;
+          scanLogEntries.push({
+            clientId: organisation.id,
+            userId: uploaderId,
+            referenceId: card.id,
+            demo: Boolean(organisation.isDemoAccount),
+            platform: card.uploadPlatform || "",
+            name: (finalExtraction?.name || "").trim() || null
+          });
+        }
+
+        const batch = batchesById.get(card.batchId);
+        if (batch) {
+          if (status === "completed" || status === "saved") batch.completedFiles += 1;
+          if (status === "requires_review") batch.reviewRequiredCount += 1;
+          if (card.duplicateImageOf) batch.duplicateCount += 1;
+          touchedBatchIds.add(batch.id);
         }
       }
 
-      // Only count a scan credit when the OCR provider actually processed the
-      // card (billable). Poor-quality images and failed scans are routed to
-      // review without charging the client (D1: only successful scans count).
-      const organisation = orgsById.get(card.organisationId);
-      if (organisation && billable) {
-        // The ledger is the source of truth. Legacy counters are updated only
-        // for the local-JSON development fallback where PostgreSQL is absent.
-        if (!pgPool) {
-          organisation.scansUsed = Number(organisation.scansUsed || 0) + 1;
-          organisation.scanLimit = Number(organisation.scanLimit || PLAN_LIMITS[organisation.plan] || 0);
-          organisation.updatedAt = now();
-        }
-        const uploaderId = batchesById.get(card.batchId)?.uploadedBy || null;
-        scanLogEntries.push({
-          clientId: organisation.id,
-          userId: uploaderId,
-          referenceId: card.id,
-          demo: Boolean(organisation.isDemoAccount),
-          platform: card.uploadPlatform || "",
-          name: (finalExtraction?.name || "").trim() || null
+      for (const batchId of touchedBatchIds) {
+        const batch = batchesById.get(batchId);
+        const stillQueued = db.cards.some((c) => c.batchId === batchId && c.status === "queued" && !c.deletedAt);
+        if (!stillQueued) batch.status = batch.failedFiles === batch.totalFiles ? "failed" : "completed";
+      }
+
+      // Charge before committing the card result. If the ledger write fails the
+      // queue retries the card; idempotency prevents a retry charging twice.
+      if (pgPool) {
+        const charged = await Promise.all(scanLogEntries.map((s) => consumeUsageCredit({
+          clientId: s.clientId, userId: s.userId, referenceId: s.referenceId, demo: s.demo,
+          idempotencyKey: `scan:${s.referenceId}`, metadata: { demo: s.demo }
+        })));
+        if (charged.some((ok) => !ok)) throw new Error("A queued card no longer has an available ledger credit.");
+        // Keep legacy fields synchronized for old exports and top-up carryover
+        // calculations. Access checks and admin reporting never read this cache.
+        scanLogEntries.forEach((scan) => {
+          const organisation = orgsById.get(scan.clientId);
+          if (organisation) {
+            organisation.scansUsed = Number(organisation.scansUsed || 0) + 1;
+            organisation.updatedAt = now();
+          }
         });
       }
-
-      const batch = batchesById.get(card.batchId);
-      if (batch) {
-        if (status === "completed" || status === "saved") batch.completedFiles += 1;
-        if (status === "requires_review") batch.reviewRequiredCount += 1;
-        if (card.duplicateImageOf) batch.duplicateCount += 1;
-        touchedBatchIds.add(batch.id);
+      await saveDb(db);
+      await Promise.all(scanLogEntries.map((s) => recordProductEvent({
+          name: "scan_completed", clientId: s.clientId, userId: s.userId,
+          source: "queue", metadata: { cardId: s.referenceId, demo: s.demo, hasName: Boolean(s.name), platform: s.platform || "" }
+        })));
+    };
+    const orgOfCard = new Map(toProcess.map(({ card }) => [card.id, card.organisationId]));
+    const resultsByOrg = new Map();
+    for (const result of results) {
+      const organisationId = orgOfCard.get(result.cardId);
+      if (!organisationId) continue;
+      if (!resultsByOrg.has(organisationId)) resultsByOrg.set(organisationId, []);
+      resultsByOrg.get(organisationId).push(result);
+    }
+    let firstFailure = null;
+    for (const [organisationId, orgResults] of resultsByOrg) {
+      try {
+        await applyQueueResults(organisationId, orgResults);
+      } catch (err) {
+        firstFailure = firstFailure || err;
       }
     }
-
-    for (const batchId of touchedBatchIds) {
-      const batch = batchesById.get(batchId);
-      const stillQueued = db.cards.some((c) => c.batchId === batchId && c.status === "queued" && !c.deletedAt);
-      if (!stillQueued) batch.status = batch.failedFiles === batch.totalFiles ? "failed" : "completed";
-    }
-
-    // Charge before committing the card result. If the ledger write fails the
-    // queue retries the card; idempotency prevents a retry charging twice.
-    if (pgPool) {
-      const charged = await Promise.all(scanLogEntries.map((s) => consumeUsageCredit({
-        clientId: s.clientId, userId: s.userId, referenceId: s.referenceId, demo: s.demo,
-        idempotencyKey: `scan:${s.referenceId}`, metadata: { demo: s.demo }
-      })));
-      if (charged.some((ok) => !ok)) throw new Error("A queued card no longer has an available ledger credit.");
-      // Keep legacy fields synchronized for old exports and top-up carryover
-      // calculations. Access checks and admin reporting never read this cache.
-      scanLogEntries.forEach((scan) => {
-        const organisation = orgsById.get(scan.clientId);
-        if (organisation) {
-          organisation.scansUsed = Number(organisation.scansUsed || 0) + 1;
-          organisation.updatedAt = now();
-        }
-      });
-    }
-    await saveDb(db);
-    await Promise.all(scanLogEntries.map((s) => recordProductEvent({
-        name: "scan_completed", clientId: s.clientId, userId: s.userId,
-        source: "queue", metadata: { cardId: s.referenceId, demo: s.demo, hasName: Boolean(s.name), platform: s.platform || "" }
-      })));
+    if (firstFailure) throw firstFailure;
     nextDelay = queuedCards.length > toProcess.length ? 200 : 3000;
   } catch (err) {
     console.error("[queue] processing cycle failed:", err.message);
@@ -7244,7 +7442,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "excel-import-2026-12-05",
+        build: "workspace-copies-2026-12-09",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -7257,7 +7455,7 @@ async function handleApi(req, res, pathname) {
     }
   }
 
-  const db = readDb();
+  const db = readDb(requestDataScope(req, pathname));
   try {
     // WhatsApp webhook — PUBLIC (Meta calls it, no cookie). GET verifies the
     // subscription; POST delivers events and is validated by app-secret signature.
@@ -7873,7 +8071,8 @@ async function handleApi(req, res, pathname) {
 
     if (req.method === "POST" && pathname === "/api/auth/logout") {
       const sessionId = verifySessionCookie(parseCookies(req).session);
-      const nextDb = readDb();
+      // Only the sessions table changes: the shared tables are enough.
+      const nextDb = readDb(NO_WORKSPACE);
       nextDb.sessions = nextDb.sessions.filter((s) => s.id !== sessionId);
       await saveDb(nextDb);
       return send(res, 200, { ok: true }, { "Set-Cookie": sessionCookie(req, "", 0) });
@@ -12864,6 +13063,8 @@ module.exports = {
   ensureStorage,
   saveDb,
   readDb,
+  requestDataScope,
+  processQueueCycle,
   rateLimit,
   refundRateLimit,
   getDb: () => dbCache,
