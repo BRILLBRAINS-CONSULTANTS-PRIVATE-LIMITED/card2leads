@@ -2657,6 +2657,25 @@ function send(res, status, body, headers = {}) {
   res.end(payload);
 }
 
+// Card photos and voice-note audio are written once, when uploaded, under a
+// new id, so the file behind a link never changes. The browser keeps its copy
+// but asks again each time ("no-cache"): the request still goes through the
+// sign-in and workspace check, and an unchanged file is answered with a bare
+// 304 instead of the whole photo. Nothing is held anywhere it could be read
+// without signing in, and "private" keeps Cloudflare from storing it.
+function sendPrivateFile(req, res, filePath, contentType) {
+  const stat = fs.statSync(filePath);
+  const etag = `"${crypto.createHash("sha1").update(`${filePath}:${stat.size}:${stat.mtimeMs}`).digest("hex").slice(0, 27)}"`;
+  const headers = { "Cache-Control": "private, no-cache", ETag: etag };
+  const asked = String(req.headers["if-none-match"] || "").split(",").map((value) => value.trim().replace(/^W\//, ""));
+  if (asked.includes(etag)) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  send(res, 200, fs.readFileSync(filePath), { "Content-Type": contentType, ...headers });
+}
+
 function error(res, status, message, details = {}) {
   send(res, status, { error: message, ...details });
 }
@@ -7442,7 +7461,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "workspace-copies-2026-12-09",
+        build: "photo-cache-2026-12-09",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -9357,7 +9376,7 @@ async function handleApi(req, res, pathname) {
       const noteId = pathname.split("/")[3];
       const note = db.voiceNotes.find((item) => item.id === noteId && item.organisationId === user.organisationId && !item.deletedAt);
       if (!note || !note.audioPath || !fs.existsSync(note.audioPath)) return error(res, 404, "Voice note audio not found.");
-      return send(res, 200, fs.readFileSync(note.audioPath), { "Content-Type": note.audioMimeType || "audio/webm", "Cache-Control": "private, no-store" });
+      return sendPrivateFile(req, res, note.audioPath, note.audioMimeType || "audio/webm");
     }
 
     if (req.method === "DELETE" && pathname.startsWith("/api/voice-notes/") && !pathname.endsWith("/audio")) {
@@ -9421,16 +9440,14 @@ async function handleApi(req, res, pathname) {
       const cardId = pathname.split("/")[3];
       const card = db.cards.find((c) => c.id === cardId && c.organisationId === user.organisationId);
       if (!card || !fs.existsSync(card.storagePath)) return error(res, 404, "Card image not found.");
-      const image = fs.readFileSync(card.storagePath);
-      return send(res, 200, image, { "Content-Type": card.fileType, "Cache-Control": "private, no-store" });
+      return sendPrivateFile(req, res, card.storagePath, card.fileType);
     }
 
     if (req.method === "GET" && pathname.startsWith("/api/cards/") && pathname.endsWith("/back-image")) {
       const cardId = pathname.split("/")[3];
       const card = db.cards.find((c) => c.id === cardId && c.organisationId === user.organisationId);
       if (!card?.backStoragePath || !fs.existsSync(card.backStoragePath)) return error(res, 404, "Back image not found.");
-      const image = fs.readFileSync(card.backStoragePath);
-      return send(res, 200, image, { "Content-Type": card.backFileType || "image/jpeg", "Cache-Control": "private, no-store" });
+      return sendPrivateFile(req, res, card.backStoragePath, card.backFileType || "image/jpeg");
     }
 
     if (req.method === "POST" && pathname.startsWith("/api/cards/") && pathname.endsWith("/save")) {
