@@ -447,10 +447,51 @@ window.addEventListener("hashchange", () => applyRouteFromLocation());
 
 let contactSearchDebounce = null;
 
+// The contacts and cards lists are reloaded after every save. The server tags
+// each list with a `sync` token; sending it back as `since` returns only the
+// items that changed (and the new order when items came or went), which are
+// merged into the copy held here. Anything that does not line up - a reply
+// for an older copy, an id we do not hold - falls back to the full list.
+const listSync = {};
+
+function forgetListSync(field) {
+  delete listSync[field];
+}
+
+function mergeListReply(held, reply, field) {
+  const incoming = Array.isArray(reply[field]) ? reply[field] : [];
+  if (!reply.delta) return incoming;
+  if (!held || held.token !== reply.base) return null;
+  const byId = new Map(held.items.map((item) => [item.id, item]));
+  if (Array.isArray(reply.order)) {
+    for (const item of incoming) byId.set(item.id, item);
+    const list = reply.order.map((id) => byId.get(id));
+    return list.every(Boolean) ? list : null;
+  }
+  if (!incoming.every((item) => byId.has(item.id))) return null;
+  for (const item of incoming) byId.set(item.id, item);
+  return held.items.map((item) => byId.get(item.id));
+}
+
+async function fetchList(path, field) {
+  for (const useHeld of [true, false]) {
+    const held = useHeld ? listSync[field] : null;
+    const url = held?.token ? `${path}${path.includes("?") ? "&" : "?"}since=${encodeURIComponent(held.token)}` : path;
+    const reply = await api(url);
+    const items = mergeListReply(held, reply, field);
+    if (items) {
+      if (reply.sync) listSync[field] = { token: reply.sync, items };
+      else forgetListSync(field);
+      return items;
+    }
+  }
+  forgetListSync(field);
+  return [];
+}
+
 async function runContactSearch(query, { refocus = false } = {}) {
   state.contactSearchQuery = query;
-  const result = await api(`/api/contacts?q=${encodeURIComponent(query)}`);
-  state.contacts = result.contacts;
+  state.contacts = await fetchList(`/api/contacts?q=${encodeURIComponent(query)}`, "contacts");
   const availableIds = new Set(state.contacts.map((contact) => contact.id));
   state.selectedContactIds = new Set([...state.selectedContactIds].filter((id) => availableIds.has(id)));
   render();
@@ -468,12 +509,12 @@ async function refreshAll() {
   state.overview = await api("/api/overview");
   state.organisation = state.overview.organisation || state.organisation;
   const [cards, contacts, team] = await Promise.all([
-    api("/api/cards"),
-    api(`/api/contacts?q=${encodeURIComponent(state.contactSearchQuery || "")}`),
+    fetchList("/api/cards", "cards"),
+    fetchList(`/api/contacts?q=${encodeURIComponent(state.contactSearchQuery || "")}`, "contacts"),
     api("/api/team")
   ]);
-  state.cards = cards.cards;
-  state.contacts = contacts.contacts;
+  state.cards = cards;
+  state.contacts = contacts;
   state.teamMembers = team.members || [];
   // Start with nothing selected — bulk actions are opt-in, safer than pre-selecting all.
   const availableIds = new Set(state.contacts.map((contact) => contact.id));
@@ -553,7 +594,7 @@ function ensureQueuePolling() {
       return;
     }
     try {
-      const result = await api("/api/cards");
+      const result = { cards: await fetchList("/api/cards", "cards") };
       const queuedNow = result.cards.filter((card) => card.status === "queued").length;
       // A card leaving the queue means it was auto-saved into Contacts (or moved
       // to review). Pull the full state so the Contacts list and the nav counts
@@ -1319,6 +1360,8 @@ async function logout() {
   state.csrfToken = "";
   state.cards = [];
   state.contacts = [];
+  forgetListSync("cards");
+  forgetListSync("contacts");
   state.selectedFiles = [];
   state.authInfo = "";
   state.pendingVerificationEmail = "";
@@ -3745,6 +3788,9 @@ async function markContactsMessaged(ids) {
     const contact = state.contacts.find((item) => item.id === id);
     if (contact) contact.messageSentAt = new Date().toISOString();
   });
+  // Changed here ahead of the server: the next reload takes the full list, so
+  // this is corrected if the server did not record it.
+  forgetListSync("contacts");
   render();
   try {
     await api("/api/contacts/mark-messaged", { method: "POST", body: { ids, sent: true } });
@@ -6306,6 +6352,7 @@ async function removeTeamMember(memberId, memberName) {
     const result = await api(`/api/team/${memberId}`, { method: "DELETE" });
     state.teamMembers = result.members || [];
     if (result.unassigned) {
+      forgetListSync("contacts");
       state.contacts.forEach((contact) => {
         if (contact.assignedToId === memberId) {
           contact.assignedToId = "";

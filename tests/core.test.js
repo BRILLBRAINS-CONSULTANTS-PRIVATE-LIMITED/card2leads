@@ -85,8 +85,9 @@ test("VCF export packages exhibition contacts for phone import", () => {
   ]).toString("utf8");
 
   assert.match(vcf, /BEGIN:VCARD/);
-  // Display name is "[Exhibition Year]. Person Name. City State" (buildContactDisplayName).
-  assert.match(vcf, /FN:\[IIJS 2026\]\. Riya Shah/);
+  // Display name follows the default saved-name format,
+  // state.exhibition.name.company.city (buildContactDisplayName).
+  assert.match(vcf, /FN:IIJS 2026\.Riya Shah\.ABC Jewels/);
   assert.match(vcf, /TEL;TYPE=CELL:\+91 98765 43210/);
   assert.match(vcf, /ORG:ABC Jewels/);
   assert.match(vcf, /September mein follow up karna hai/);
@@ -106,7 +107,7 @@ test("Google Contacts payload keeps exhibition identity and voice remarks", () =
     exhibitionDate: "2026-07-18",
     voiceTranscript: "September mein follow up karna hai."
   });
-  assert.equal(person.names[0].unstructuredName, "[IIJS 2026]. Riya Shah");
+  assert.equal(person.names[0].unstructuredName, "IIJS 2026.Riya Shah.ABC Jewels");
   assert.equal(person.phoneNumbers.length, 2);
   assert.equal(person.organizations[0].name, "ABC Jewels");
   assert.ok(person.biographies[0].value.includes("September"));
@@ -125,7 +126,7 @@ test("Google Contacts names include a searchable exhibition and year suffix", ()
       exhibitionName: "GJEPC",
       exhibitionDate: "2026-06-10"
     }),
-    "[GJEPC 2026]. Naveen Kumar"
+    "GJEPC 2026.Naveen Kumar"
   );
   assert.equal(
     googleContactDisplayName({
@@ -133,7 +134,7 @@ test("Google Contacts names include a searchable exhibition and year suffix", ()
       exhibitionName: "IIJS 2026",
       exhibitionDate: "2026-07-18"
     }),
-    "[IIJS 2026]. Riya Shah"
+    "IIJS 2026.Riya Shah"
   );
 });
 
@@ -145,7 +146,7 @@ test("Saved contact name maps state from the city when the card omitted it", () 
       exhibitionDate: "2026-06-10",
       city: "Jaipur"
     }),
-    "[GJEPC 2026]. Ashish Dosaya. Jaipur Rajasthan"
+    "RJ.GJEPC 2026.Ashish Dosaya.Jaipur"
   );
 });
 

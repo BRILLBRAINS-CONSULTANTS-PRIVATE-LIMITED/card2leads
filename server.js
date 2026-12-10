@@ -2676,6 +2676,82 @@ function sendPrivateFile(req, res, filePath, contentType) {
   send(res, 200, fs.readFileSync(filePath), { "Content-Type": contentType, ...headers });
 }
 
+// List refreshes send only what changed.
+//
+// The website and the app reload the whole contacts and cards lists after
+// every save, and every second or so while cards are being read - megabytes
+// for a large workspace, each time. Each list reply now carries a `sync` token
+// naming a compact note of what was sent: every item's id, in order, and a
+// hash of the item exactly as sent. A client that sends that token back as
+// `since` gets only the items whose hash differs, plus the new order when the
+// set or order of items changed. Because the comparison is of the finished
+// items, it is right whatever an item is built from (its card, linked
+// contacts, the exhibition, the name format). A note that is missing - server
+// restarted, another session's, or dropped to stay inside the memory budget -
+// just means a full list, as before. Clients that never send `since` see no
+// change except the extra `sync` field.
+const LIST_SYNC_MAX_BYTES = Math.max(1, Number(process.env.LIST_SYNC_MAX_MB || 48)) * 1024 * 1024;
+const LIST_SYNC_PER_SESSION = 3;
+const LIST_HASH_LENGTH = 12;
+const listSnapshots = new Map(); // token -> { owner, key, ids, hashes, count, bytes }
+const listSnapshotsByOwner = new Map(); // `${owner}|${key}` -> [token, ...] oldest first
+let listSnapshotBytes = 0;
+
+function dropListSnapshot(token) {
+  const snapshot = listSnapshots.get(token);
+  if (!snapshot) return;
+  listSnapshots.delete(token);
+  listSnapshotBytes -= snapshot.bytes;
+  const ownerKey = `${snapshot.owner}|${snapshot.key}`;
+  const tokens = listSnapshotsByOwner.get(ownerKey);
+  if (!tokens) return;
+  const at = tokens.indexOf(token);
+  if (at >= 0) tokens.splice(at, 1);
+  if (!tokens.length) listSnapshotsByOwner.delete(ownerKey);
+}
+
+function rememberListSnapshot(owner, key, ids, hashes, count) {
+  const token = crypto.randomBytes(12).toString("base64url");
+  const bytes = ids.length + hashes.length + 160;
+  listSnapshots.set(token, { owner, key, ids, hashes, count, bytes });
+  listSnapshotBytes += bytes;
+  const ownerKey = `${owner}|${key}`;
+  const tokens = listSnapshotsByOwner.get(ownerKey) || [];
+  tokens.push(token);
+  listSnapshotsByOwner.set(ownerKey, tokens);
+  while (tokens.length > LIST_SYNC_PER_SESSION) dropListSnapshot(tokens[0]);
+  // Oldest first (a Map keeps insertion order), never the one just made.
+  for (const oldest of listSnapshots.keys()) {
+    if (listSnapshotBytes <= LIST_SYNC_MAX_BYTES || oldest === token) break;
+    dropListSnapshot(oldest);
+  }
+  return token;
+}
+
+function sendList(req, res, key, field, items) {
+  const owner = verifySessionCookie(parseCookies(req).session) || "";
+  const texts = items.map((item) => JSON.stringify(item));
+  const ids = items.map((item) => (item && typeof item.id === "string" ? item.id : ""));
+  const usable = owner && ids.every((id) => id && !id.includes("\n")) && new Set(ids).size === ids.length;
+  if (!usable) return send(res, 200, { [field]: items });
+  const hashes = texts.map((text) => crypto.createHash("sha1").update(text).digest("base64url").slice(0, LIST_HASH_LENGTH));
+  const joinedIds = ids.join("\n");
+  const joinedHashes = hashes.join("");
+  const since = String(new URL(req.url, "http://local").searchParams.get("since") || "");
+  const previous = since ? listSnapshots.get(since) : null;
+  const token = rememberListSnapshot(owner, key, joinedIds, joinedHashes, ids.length);
+  if (!previous || previous.owner !== owner || previous.key !== key) {
+    return send(res, 200, `{${JSON.stringify(field)}:[${texts.join(",")}],"sync":${JSON.stringify(token)}}`, { "Content-Type": "application/json; charset=utf-8" });
+  }
+  const sent = new Map();
+  const previousIds = previous.count ? previous.ids.split("\n") : [];
+  previousIds.forEach((id, index) => sent.set(id, previous.hashes.slice(index * LIST_HASH_LENGTH, (index + 1) * LIST_HASH_LENGTH)));
+  const changed = [];
+  ids.forEach((id, index) => { if (sent.get(id) !== hashes[index]) changed.push(texts[index]); });
+  const order = previous.ids === joinedIds ? "" : `,"order":${JSON.stringify(ids)}`;
+  return send(res, 200, `{"delta":true,"base":${JSON.stringify(since)},"sync":${JSON.stringify(token)},${JSON.stringify(field)}:[${changed.join(",")}]${order}}`, { "Content-Type": "application/json; charset=utf-8" });
+}
+
 function error(res, status, message, details = {}) {
   send(res, status, { error: message, ...details });
 }
@@ -7461,7 +7537,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "photo-cache-2026-12-09",
+        build: "list-delta-2026-12-10",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -9287,7 +9363,7 @@ async function handleApi(req, res, pathname) {
           }
           return card;
         });
-      return send(res, 200, { cards });
+      return sendList(req, res, "cards", "cards", cards);
     }
 
     // Dictation for a single form field (remarks, requirement, follow-up...):
@@ -9609,7 +9685,7 @@ async function handleApi(req, res, pathname) {
         contacts = contacts.filter((c) => contactMatchesQuery(c, query));
       }
       contacts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      return send(res, 200, { contacts: contacts.map((contact) => withCardImages(db, contact)) });
+      return sendList(req, res, `contacts|${query}`, "contacts", contacts.map((contact) => withCardImages(db, contact)));
     }
 
     if (req.method === "GET" && pathname === "/api/team") {
@@ -13082,6 +13158,7 @@ module.exports = {
   readDb,
   requestDataScope,
   processQueueCycle,
+  sendList,
   rateLimit,
   refundRateLimit,
   getDb: () => dbCache,
