@@ -845,33 +845,57 @@ function dishaaRows() {
   ];
 }
 
-test("invoice numbers follow the payment date, oldest first", () => {
-  // The November payment was opened first, so it had already taken 0001.
-  const db = {
-    organisations: [{
-      id: "org_d",
-      invoices: {
-        pay_nov19: { number: "BBTech0001/26-27", fy: "2026-27", seq: 1, scans: 1000, issuedAt: "2026-11-19T07:00:00.000Z", notifiedAt: "2026-11-19T07:01:00.000Z", paymentKey: "pay_nov19" }
-      }
-    }]
-  };
-
+test("payments without a number are numbered in payment-date order", () => {
+  const db = { organisations: [{ id: "org_d", invoices: {} }] };
   resequenceInvoices(db, dishaaRows());
   const invoices = db.organisations[0].invoices;
   assert.equal(invoices.pay_sep.number, "BBTech0001/26-27");
   assert.equal(invoices.pay_nov14.number, "BBTech0002/26-27");
   assert.equal(invoices.pay_nov19.number, "BBTech0003/26-27");
 
-  // Renumbering moves the number and nothing else: when it was issued, what it
-  // covered and whether it has been sent are facts about that invoice.
-  assert.equal(invoices.pay_nov19.issuedAt, "2026-11-19T07:00:00.000Z");
-  assert.equal(invoices.pay_nov19.notifiedAt, "2026-11-19T07:01:00.000Z");
-  assert.equal(invoices.pay_nov19.scans, 1000);
-
   // Running it again must not shuffle anything.
   resequenceInvoices(db, dishaaRows());
   assert.equal(db.organisations[0].invoices.pay_sep.number, "BBTech0001/26-27");
   assert.equal(db.organisations[0].invoices.pay_nov19.number, "BBTech0003/26-27");
+});
+
+test("an issued invoice number never changes, and the next one follows the highest", () => {
+  // Kuldeep's invoice went out as 0005 (0004 was never used), so it stays
+  // 0005 and the next invoice is 0006, not 0004 or 0005.
+  const issued = (key, seq) => ({ number: `BBTech000${seq}/26-27`, fy: "2026-27", seq, issuedAt: "2026-12-02T07:00:00.000Z", notifiedAt: "2026-12-02T07:01:00.000Z", paymentKey: key });
+  const db = {
+    organisations: [
+      { id: "org_d", invoices: { pay_sep: issued("pay_sep", 1), pay_nov14: issued("pay_nov14", 2), pay_nov19: issued("pay_nov19", 3) } },
+      { id: "org_k", invoices: { pay_dec: issued("pay_dec", 5) } },
+      { id: "org_n", invoices: {} }
+    ]
+  };
+  const kuldeep = { client_id: "org_k", provider_payment_id: "pay_dec", amount_paise: 129900, plan: "quarterly", status: "paid", completed_at: "2026-12-02T06:00:00.000Z", created_at: "2026-12-02T06:00:00.000Z" };
+  const next = { id: "p_new", client_id: "org_n", provider_payment_id: "pay_new", amount_paise: 89900, plan: "quarterly", status: "paid", completed_at: "2026-12-24T06:00:00.000Z", created_at: "2026-12-24T06:00:00.000Z" };
+  resequenceInvoices(db, [...dishaaRows(), { ...kuldeep, id: "a" }, { ...kuldeep, id: "b" }, next]);
+  assert.equal(db.organisations[1].invoices.pay_dec.number, "BBTech0005/26-27");
+  assert.equal(db.organisations[1].invoices.pay_dec.notifiedAt, "2026-12-02T07:01:00.000Z");
+  assert.equal(db.organisations[2].invoices.pay_new.number, "BBTech0006/26-27");
+  assert.equal(db.organisations[0].invoices.pay_nov19.number, "BBTech0003/26-27");
+});
+
+test("a number set by hand is refused when another invoice has it, and moves the next one on", () => {
+  const { invoiceNumberHolder } = require("../server.js");
+  const db = {
+    organisations: [
+      { id: "org_d", name: "Dishaa", invoices: { pay_nov19: { number: "BBTech0003/26-27", fy: "2026-27", seq: 3 } } },
+      { id: "org_k", name: "Kuldeep", invoices: { pay_dec: { number: "BBTech0004/26-27", fy: "2026-27", seq: 4 } } },
+      { id: "org_n", invoices: {} }
+    ]
+  };
+  assert.equal(invoiceNumberHolder(db, "2026-27", 3, "pay_dec").org.name, "Dishaa");
+  assert.equal(invoiceNumberHolder(db, "2026-27", 4, "pay_dec"), null, "its own number is not a clash");
+  assert.equal(invoiceNumberHolder(db, "2025-26", 3, "pay_dec"), null, "another year's series is separate");
+  // What the admin action does once the number is free: 0004 becomes 0005,
+  // and the next invoice issued is 0006.
+  Object.assign(db.organisations[1].invoices.pay_dec, { seq: 5, number: "BBTech0005/26-27" });
+  resequenceInvoices(db, [{ id: "n", client_id: "org_n", provider_payment_id: "pay_new", status: "paid", completed_at: "2026-12-24T06:00:00.000Z", created_at: "2026-12-24T06:00:00.000Z" }]);
+  assert.equal(db.organisations[2].invoices.pay_new.number, "BBTech0006/26-27");
 });
 
 test("a payment recorded twice still takes one invoice number, with no gap", () => {
@@ -902,9 +926,9 @@ test("the invoice series is global and splits on the financial year", () => {
   assert.equal(db.organisations[0].invoices.pay_may.number, "BBTech0002/26-27");
 });
 
-test("a payment that is no longer paid loses its invoice number", () => {
-  // Otherwise the refunded invoice keeps a number that resequencing has since
-  // handed to a real one, and two invoices carry the same number.
+test("a refunded payment's invoice number stays used and is never given out again", () => {
+  // The invoice was issued; a refund is settled with a credit note, not by
+  // handing its number to someone else.
   const db = {
     organisations: [{
       id: "org_d",
@@ -915,9 +939,12 @@ test("a payment that is no longer paid loses its invoice number", () => {
     }]
   };
   resequenceInvoices(db, dishaaRows());
-  assert.equal(db.organisations[0].invoices.pay_refunded, undefined);
-  assert.equal(db.organisations[0].invoices.pay_sep.number, "BBTech0001/26-27");
-  const numbers = Object.values(db.organisations[0].invoices).map((i) => i.number);
+  const invoices = db.organisations[0].invoices;
+  assert.equal(invoices.pay_refunded.number, "BBTech0001/26-27");
+  assert.equal(invoices.pay_sep.number, "BBTech0002/26-27");
+  assert.equal(invoices.pay_nov14.number, "BBTech0003/26-27");
+  assert.equal(invoices.pay_nov19.number, "BBTech0004/26-27");
+  const numbers = Object.values(invoices).map((i) => i.number);
   assert.equal(new Set(numbers).size, numbers.length, "no two invoices share a number");
 });
 

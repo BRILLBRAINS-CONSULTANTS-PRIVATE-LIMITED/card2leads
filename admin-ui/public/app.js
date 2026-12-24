@@ -454,7 +454,7 @@
 
     var payments = (c.payments && c.payments.length) ?
       '<table class="mini-table"><thead><tr><th>Date</th><th>Amount</th><th>Plan</th><th>Status</th><th>Invoice date</th><th>Invoice</th></tr></thead><tbody>' +
-      c.payments.map(function (p) { return "<tr><td>" + fmtDate(p.created_at) + "</td><td>" + money(p.amount_paise, p.currency) + "</td><td>" + esc(p.plan || "—") + "</td><td>" + esc(p.status) + "</td><td>" + invoiceDateCell(c.clientId, p) + "</td><td>" + (p.status === "paid" ? '<a class="invoice-link" href="/api/admin/clients/' + encodeURIComponent(c.clientId) + '/invoice?payment=' + encodeURIComponent(p.id) + '" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>GST invoice</a>' : "—") + "</td></tr>"; }).join("") +
+      c.payments.map(function (p) { return "<tr><td>" + fmtDate(p.created_at) + "</td><td>" + money(p.amount_paise, p.currency) + "</td><td>" + esc(p.plan || "—") + "</td><td>" + esc(p.status) + "</td><td>" + invoiceDateCell(c.clientId, p) + "</td><td>" + (p.status === "paid" ? invoiceNumberCell(p) + '<a class="invoice-link" href="/api/admin/clients/' + encodeURIComponent(c.clientId) + '/invoice?payment=' + encodeURIComponent(p.id) + '" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>GST invoice</a>' : "—") + "</td></tr>"; }).join("") +
       "</tbody></table>" :
       '<div class="empty-mini">No payment records yet.</div>';
 
@@ -615,6 +615,15 @@
       '" data-current="' + esc(p.invoiceDate ? String(p.invoicePrinted).slice(0, 10) : "") + '">Change</button>';
   }
 
+  // The invoice's number, with a way to correct it. An invoice that has not
+  // been opened or sent yet has no number, so there is nothing to change.
+  function invoiceNumberCell(p) {
+    if (!p.invoiceNumber) return "";
+    var serial = String(p.invoiceNumber).replace(/^\D*0*(\d+)\/.*$/, "$1");
+    return '<span class="invoice-number">' + esc(p.invoiceNumber) + '</span> <button type="button" class="linkish" data-act="invoice-number" data-payment="' + esc(p.id) +
+      '" data-current="' + esc(p.invoiceNumber) + '" data-serial="' + esc(serial) + '">Change</button><br>';
+  }
+
   function wireClientActions(root, c, refresh) {
     var menu = root.querySelector(".overflow-menu");
     Array.prototype.forEach.call(root.querySelectorAll("[data-act]"), function (btn) {
@@ -759,9 +768,26 @@
           title: "Invoice date",
           submitLabel: "Save date",
           sub: "This invoice only.",
-          note: { kind: "info", text: "The date printed on this GST invoice. The payment keeps its own date, so the ledger still says when the money actually moved. Leave the field empty to go back to the payment's date. Invoice numbers run in printed-date order, so moving an invoice can renumber the series." },
+          note: { kind: "info", text: "The date printed on this GST invoice. The payment keeps its own date, so the ledger still says when the money actually moved. Leave the field empty to go back to the payment's date. The invoice keeps its number, so the date has to stay within the same financial year." },
           payload: { payment: paymentId },
           fields: [{ key: "date", type: "text", label: "Invoice date (YYYY-MM-DD)", value: current, placeholder: "2026-11-01" }]
+        };
+      }
+      case "invoice-number": {
+        var numPayment = btn ? btn.getAttribute("data-payment") : "";
+        var numCurrent = btn ? btn.getAttribute("data-current") : "";
+        var numSerial = btn ? btn.getAttribute("data-serial") : "";
+        return {
+          endpoint: "invoice-number",
+          title: "Invoice number",
+          submitLabel: "Save number",
+          sub: "This invoice only · currently " + numCurrent,
+          note: { kind: "warn", text: "Issued numbers never change on their own, and each new invoice takes the next number after the highest one in use. Set this invoice to 5 and the next one issued will be 6. A number already on another invoice is refused. Copies already emailed keep the number they were sent with." },
+          payload: { payment: numPayment },
+          fields: [
+            { key: "number", type: "number", label: "Serial number (e.g. 5 for BBTech0005)", required: true, value: numSerial, min: 1 },
+            { key: "reason", type: "text", label: "Reason", required: true, placeholder: "Why change the number?" }
+          ]
         };
       }
       case "whatsapp-feature": {

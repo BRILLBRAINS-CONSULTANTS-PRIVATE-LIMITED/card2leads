@@ -3332,13 +3332,22 @@ async function syncInvoiceNumbers(db) {
 // database behind it.
 function resequenceInvoices(db, rows) {
   const orgById = new Map(db.organisations.map((o) => [o.id, o]));
-  const paidKeys = new Set();
-  // Numbers are assigned by payment date, not by the order invoices happen to
-  // be opened in, and every number is rewritten each time rather than only the
-  // missing ones. Filling gaps alone leaves an invoice that was numbered early
-  // sitting at the top of the series forever, which is the problem this is
-  // here to fix.
-  const nextSeqForFy = new Map();
+  // An invoice number, once issued, is final: it has gone to the customer and
+  // to the books, so nothing here ever changes or reuses one. Each payment
+  // that has no number yet takes the next after the highest number already
+  // used in its financial year, across every client. That includes numbers
+  // on invoices whose payment was later refunded, which stay used. (This used
+  // to renumber the whole series by payment date each time, which moved
+  // numbers that had already been sent.) Payments without a number are
+  // numbered oldest first, so new invoices still follow payment order.
+  const highest = new Map();
+  for (const o of db.organisations) {
+    if (!o.invoices || typeof o.invoices !== "object" || Array.isArray(o.invoices)) continue;
+    for (const inv of Object.values(o.invoices)) {
+      if (inv && inv.fy && Number(inv.seq) > (highest.get(inv.fy) || 0)) highest.set(inv.fy, Number(inv.seq));
+    }
+  }
+  const seen = new Set();
   for (const p of rows) {
     const org = orgById.get(p.client_id);
     if (!org) continue;
@@ -3346,35 +3355,37 @@ function resequenceInvoices(db, rows) {
     // One payment, one invoice number. The same Razorpay payment could be
     // recorded twice (checkout confirmation and webhook racing), and counting
     // the second copy moved that invoice up a number and left a gap.
-    if (!key || paidKeys.has(key)) continue;
-    paidKeys.add(key);
-    const existingForDate = (orgById.get(p.client_id)?.invoices || {})[key];
-    const fy = invoiceFinancialYear(invoiceDateFor(p, existingForDate));
-    const seq = nextSeqForFy.has(fy) ? nextSeqForFy.get(fy) + 1 : invoiceFirstNumber(fy);
-    nextSeqForFy.set(fy, seq);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     org.invoices = org.invoices && typeof org.invoices === "object" && !Array.isArray(org.invoices) ? org.invoices : {};
-    const existing = org.invoices[key] || {};
-    // Only the number and its place in the series move. When it was issued,
-    // how many scans it covered and whether it has already been sent are facts
-    // about the invoice and are carried over untouched.
+    const existing = org.invoices[key];
+    if (existing && existing.number) continue;
+    const fy = invoiceFinancialYear(invoiceDateFor(p, existing));
+    // Never below where the hand-written book left off.
+    const seq = Math.max((highest.get(fy) || 0) + 1, invoiceFirstNumber(fy));
+    highest.set(fy, seq);
     org.invoices[key] = {
-      ...existing,
+      ...(existing || {}),
       number: invoiceNumberFor(fy, seq),
       fy,
       seq,
-      scans: existing.scans == null ? paymentScans(p) : existing.scans,
-      issuedAt: existing.issuedAt || now(),
+      scans: existing && existing.scans != null ? existing.scans : paymentScans(p),
+      issuedAt: (existing && existing.issuedAt) || now(),
       paymentKey: key
     };
   }
-  // A payment that is no longer paid - refunded or voided - must not keep a
-  // number, or it would collide with the one just handed to a real invoice.
-  for (const org of db.organisations) {
-    if (!org.invoices || typeof org.invoices !== "object" || Array.isArray(org.invoices)) continue;
-    for (const key of Object.keys(org.invoices)) {
-      if (!paidKeys.has(key)) delete org.invoices[key];
+}
+
+// Another invoice already carrying this number in this financial year, if
+// any, so a number set by hand can never be on two invoices.
+function invoiceNumberHolder(db, fy, seq, exceptKey) {
+  for (const o of db.organisations) {
+    if (!o.invoices || typeof o.invoices !== "object" || Array.isArray(o.invoices)) continue;
+    for (const [key, inv] of Object.entries(o.invoices)) {
+      if (key !== exceptKey && inv && inv.fy === fy && Number(inv.seq) === Number(seq)) return { org: o, key, invoice: inv };
     }
   }
+  return null;
 }
 
 function invoiceLineDescription(payment) {
@@ -6431,13 +6442,46 @@ async function handleAdminApi(req, res, pathname) {
       await syncInvoiceNumbers(db);
       const record = assignInvoiceNumber(db, org, payment);
       const prev = { invoiceDate: record.invoiceDate || "", printed: invoiceDateFor(payment, record) };
+      // The number stays as issued, and it belongs to one financial year's
+      // series, so the date can move only within that year.
+      const printedFy = invoiceFinancialYear(iso || payment.completed_at || payment.created_at);
+      if (record.fy && printedFy !== record.fy) {
+        return error(res, 400, `${record.number} is in the ${record.fy} series, so its date has to stay within that financial year.`);
+      }
       if (iso) record.invoiceDate = iso; else delete record.invoiceDate;
-      // The series runs in printed-date order, so moving one re-places it.
-      await syncInvoiceNumbers(db);
-      const after = assignInvoiceNumber(db, org, payment);
+      const after = record;
       await saveDb(db);
       await adminAudit(admin, { clientId, action: iso ? "INVOICE_DATE_SET" : "INVOICE_DATE_CLEARED", previousValue: prev, newValue: { invoiceDate: after.invoiceDate || "", printed: invoiceDateFor(payment, after), number: after.number }, reason });
       return send(res, 200, { ok: true, invoiceDate: after.invoiceDate || "", printed: invoiceDateFor(payment, after), number: after.number });
+    }
+
+    // Correct one invoice's number by hand, within its own financial year.
+    // Numbers are otherwise never changed, so this is the one way to, and it
+    // refuses a number that another invoice already carries. Invoices issued
+    // after this take the next number after the highest in use, so setting
+    // the highest invoice to 0005 makes the next one 0006. Copies already
+    // emailed keep the number they were sent with.
+    if (action === "invoice-number") {
+      const paymentId = String(body.payment || "").trim();
+      if (!paymentId) return error(res, 400, "Which payment's invoice?");
+      if (!reason) return error(res, 400, "A reason is required to change an invoice number.");
+      const payment = await fetchClientPayment(clientId, paymentId);
+      if (!payment || payment.status !== "paid") return error(res, 404, "Paid invoice not found for this payment.");
+      const raw = String(body.number || "").trim();
+      const wanted = /^\d{1,6}$/.test(raw) ? Number(raw) : NaN;
+      if (!Number.isInteger(wanted) || wanted < 1) return error(res, 400, "Enter the serial number only, e.g. 5 for BBTech0005.");
+      await syncInvoiceNumbers(db);
+      const record = assignInvoiceNumber(db, org, payment);
+      const key = invoiceKey(payment);
+      const holder = invoiceNumberHolder(db, record.fy, wanted, key);
+      if (holder) return error(res, 409, `${invoiceNumberFor(record.fy, wanted)} is already on another invoice (${holder.org.name || holder.org.id}).`);
+      const prev = { number: record.number };
+      record.seq = wanted;
+      record.number = invoiceNumberFor(record.fy, wanted);
+      record.renumberedAt = now();
+      await saveDb(db);
+      await adminAudit(admin, { clientId, action: "INVOICE_NUMBER_SET", previousValue: prev, newValue: { number: record.number, payment: paymentId }, reason });
+      return send(res, 200, { ok: true, number: record.number });
     }
 
     // Per-client WhatsApp Campaigns enablement. Off for every account unless
@@ -13221,6 +13265,7 @@ module.exports = {
   verifyHandoff,
   pendingAccountsCopies,
   resequenceInvoices,
+  invoiceNumberHolder,
   uniquePayments,
   recordPayment,
   setPgPoolForTests: (pool) => { pgPool = pool; },
