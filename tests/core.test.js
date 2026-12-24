@@ -874,6 +874,18 @@ test("invoice numbers follow the payment date, oldest first", () => {
   assert.equal(db.organisations[0].invoices.pay_nov19.number, "BBTech0003/26-27");
 });
 
+test("a payment recorded twice still takes one invoice number, with no gap", () => {
+  // Kuldeep's one ₹1,299 payment was recorded by both the checkout
+  // confirmation and the webhook; counting both made his invoice 0005.
+  const db = { organisations: [{ id: "org_d", invoices: {} }, { id: "org_k", invoices: {} }] };
+  const kuldeep = { client_id: "org_k", provider_payment_id: "pay_dec", amount_paise: 129900, plan: "quarterly", status: "paid", completed_at: "2026-12-02T06:00:00.000Z", created_at: "2026-12-02T06:00:00.000Z" };
+  const rows = [...dishaaRows(), { ...kuldeep, id: "p_dec_a" }, { ...kuldeep, id: "p_dec_b", completed_at: "2026-12-02T06:00:01.000Z", created_at: "2026-12-02T06:00:01.000Z" }];
+  resequenceInvoices(db, rows);
+  assert.equal(db.organisations[1].invoices.pay_dec.number, "BBTech0004/26-27");
+  assert.equal(db.organisations[1].invoices.pay_dec.seq, 4);
+  assert.deepEqual(Object.keys(db.organisations[1].invoices), ["pay_dec"]);
+});
+
 test("the invoice series is global and splits on the financial year", () => {
   const db = { organisations: [{ id: "org_a", invoices: {} }, { id: "org_b", invoices: {} }] };
   // Indian financial years start in April, so March and April belong to

@@ -3343,7 +3343,10 @@ function resequenceInvoices(db, rows) {
     const org = orgById.get(p.client_id);
     if (!org) continue;
     const key = invoiceKey(p);
-    if (!key) continue;
+    // One payment, one invoice number. The same Razorpay payment could be
+    // recorded twice (checkout confirmation and webhook racing), and counting
+    // the second copy moved that invoice up a number and left a gap.
+    if (!key || paidKeys.has(key)) continue;
     paidKeys.add(key);
     const existingForDate = (orgById.get(p.client_id)?.invoices || {})[key];
     const fy = invoiceFinancialYear(invoiceDateFor(p, existingForDate));
@@ -5589,21 +5592,62 @@ async function recordProductEvent(event) {
   }
 }
 
+// A payment is recorded once per outcome. The checkout confirmation and
+// Razorpay's webhook both record a paid payment and can arrive together; each
+// also checks that the plan was not granted yet, but on its own copy of the
+// data, so both could pass. Razorpay also re-sends a webhook it thinks was
+// missed (one failed payment had been recorded five times). The lock on the
+// payment id makes a second writer wait for the first and then find its row.
+// Returns true when a row was written.
 async function recordPayment(payment) {
-  if (!pgPool || !payment?.clientId) return;
+  if (!pgPool || !payment?.clientId) return false;
+  const status = payment.status || "paid";
+  const providerPaymentId = payment.providerPaymentId || null;
+  let client = null;
   try {
-    await pgPool.query(
+    client = await pgPool.connect();
+    await client.query("begin");
+    if (providerPaymentId) {
+      await client.query("select pg_advisory_xact_lock(hashtext($1))", [`payment:${providerPaymentId}`]);
+      const already = await client.query("select 1 from payments where provider_payment_id = $1 and status = $2 limit 1", [providerPaymentId, status]);
+      if (already.rowCount) {
+        await client.query("commit");
+        return false;
+      }
+    }
+    await client.query(
       `insert into payments (id, client_id, user_id, amount_paise, currency, plan, status, provider, provider_payment_id, provider_order_id, provider_reference, subscription_id, failure_reason, completed_at)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
       [id("pay"), payment.clientId, payment.userId || null, Number(payment.amountPaise || 0),
-       payment.currency || "INR", payment.plan || null, payment.status || "paid", payment.provider || "razorpay",
-       payment.providerPaymentId || null, payment.providerOrderId || null, payment.providerReference || null,
+       payment.currency || "INR", payment.plan || null, status, payment.provider || "razorpay",
+       providerPaymentId, payment.providerOrderId || null, payment.providerReference || null,
        payment.subscriptionId || null, payment.failureReason || null,
-       payment.status === "paid" ? new Date() : null]
+       status === "paid" ? new Date() : null]
     );
+    await client.query("commit");
+    return true;
   } catch (err) {
+    if (client) await client.query("rollback").catch(() => {});
     console.error("[payment] write failed:", err.message);
+    return false;
+  } finally {
+    if (client) client.release();
   }
+}
+
+// One row per payment: an older duplicate of the same Razorpay payment (see
+// recordPayment) is left in the table but not shown or invoiced twice. The
+// earliest row is kept, as the invoice series does.
+function uniquePayments(rows) {
+  const seen = new Set();
+  const ordered = [...rows].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  const keep = new Set(ordered.filter((row) => {
+    const key = row.provider_payment_id ? `${row.status}:${row.provider_payment_id}` : `row:${row.id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }));
+  return rows.filter((row) => keep.has(row));
 }
 
 // Paid payments for a client, newest first. Payments live only in Postgres, so
@@ -5612,7 +5656,7 @@ async function fetchClientPayments(clientId, limit = 100) {
   if (!pgPool || !clientId) return [];
   try {
     const r = await pgPool.query("select * from payments where client_id = $1 and status = 'paid' order by created_at desc limit $2", [clientId, limit]);
-    return r.rows;
+    return uniquePayments(r.rows);
   } catch (err) {
     console.error("[payment] list failed:", err.message);
     return [];
@@ -6004,7 +6048,8 @@ async function handleAdminApi(req, res, pathname) {
     const activePaid = summaries.filter((s) => ["PAID", "RENEWED"].includes(s.lifecycle)).length;
     const usageExhausted = summaries.filter((s) => s.usage.limit > 0 && s.usage.remaining <= 0).length;
     const [payFail, scansToday, pricingViewed, checkoutStarted] = await Promise.all([
-      pgPool.query("select count(*)::int as n from payments where status = 'failed'"),
+      // A failure Razorpay notified more than once is still one failed payment.
+      pgPool.query("select count(distinct coalesce(provider_payment_id, id))::int as n from payments where status = 'failed'"),
       pgPool.query("select count(*)::int as n from product_events where event_name = 'scan_completed' and created_at::date = (now() at time zone 'Asia/Kolkata')::date"),
       pgPool.query("select count(distinct client_id)::int as n from product_events where event_name = 'pricing_viewed'"),
       pgPool.query("select count(distinct client_id)::int as n from product_events where event_name = 'checkout_started'")
@@ -6099,7 +6144,7 @@ async function handleAdminApi(req, res, pathname) {
       notes: notes.rows,
       // Each paid row carries the number and the date its invoice prints, so
       // the panel can show and change them without a call per payment.
-      payments: payments.rows.map((p) => {
+      payments: uniquePayments(payments.rows).map((p) => {
         if (p.status !== "paid") return p;
         const record = (org.invoices || {})[String(p.provider_payment_id || p.id || "")] || null;
         return {
@@ -6640,7 +6685,11 @@ async function handleAdminApi(req, res, pathname) {
     const statusFilter = String(url.searchParams.get("status") || "").toLowerCase();
     const page = Math.max(1, Number(url.searchParams.get("page") || 1));
     const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize") || 25)));
-    const where = statusFilter ? "where status = $1" : "";
+    // A later copy of the same payment and outcome (see recordPayment) is
+    // left in the table but not listed or counted again.
+    const firstCopy = `not exists (select 1 from payments earlier where earlier.provider_payment_id = payments.provider_payment_id
+      and earlier.status = payments.status and (earlier.created_at, earlier.id) < (payments.created_at, payments.id))`;
+    const where = statusFilter ? `where status = $1 and ${firstCopy}` : `where ${firstCopy}`;
     const wargs = statusFilter ? [statusFilter] : [];
     const total = (await pgPool.query(`select count(*)::int as n from payments ${where}`, wargs)).rows[0].n;
     const rows = (await pgPool.query(
@@ -13172,6 +13221,9 @@ module.exports = {
   verifyHandoff,
   pendingAccountsCopies,
   resequenceInvoices,
+  uniquePayments,
+  recordPayment,
+  setPgPoolForTests: (pool) => { pgPool = pool; },
   buildBulkUpdateWorkbook,
   readWorkbookRows,
   planBulkContactUpdate,
