@@ -111,7 +111,11 @@ const fieldLabels = {
   name: "Name",
   nameNative: "Name (Original Script)",
   mobileNumber: "Mobile Number",
+  // The same person's further mobiles, " / " between them. Each becomes its
+  // own Mobile Number 2, 3... column in the download.
+  additionalMobileNumbers: "More Mobile Numbers (optional)",
   whatsappNumber: "WhatsApp Number (optional)",
+  additionalWhatsappNumbers: "More WhatsApp Numbers (optional)",
   secondaryName: "Secondary Name (optional)",
   secondaryMobileNumber: "Secondary Mobile Number (optional)",
   tertiaryName: "Tertiary Name (optional)",
@@ -119,7 +123,8 @@ const fieldLabels = {
   companyName: "Company Name",
   companyNameNative: "Company Name (Original Script)",
   designation: "Designation",
-  officeNumber: "Office Number",
+  officeNumber: "Office Numbers",
+  faxNumber: "Fax Number (optional)",
   emailAddress: "Email Address",
   secondaryEmail: "Secondary Email",
   website: "Website",
@@ -2135,7 +2140,21 @@ function contactInitials(name) {
   return words.slice(0, 2).map((w) => w[0].toUpperCase()).join("");
 }
 
+// The Mobile column of the contacts list, by the phone rules: a landline saved
+// in the mobile field shows as the office line it is.
+function listMobile(contact) {
+  const book = contact.phoneBook;
+  if (!book) return contact.mobileNumber || "";
+  // An Indian mobile as Indians write it; a foreign one with its country code.
+  const main = book.mobiles[0];
+  if (main) return (main.country && main.country !== "IN" ? main.international : main.national) || main.national || main.international || "";
+  return book.office[0] ? `${book.office[0].number} (office)` : "";
+}
+
 function contactWhatsappNumber(contact) {
+  // The server sorts every number by the phone rules and only ever offers a
+  // mobile for WhatsApp; a landline saved in the mobile field gets no link.
+  if (contact.phoneBook) return contact.phoneBook.whatsapp?.[0]?.number || "";
   const explicit = String(contact.whatsappNumber || "").replace(/\D/g, "");
   if (explicit.length >= 8) return explicit;
   const raw = String(contact.mobileNumber || "").trim();
@@ -4060,6 +4079,7 @@ function cardReview(card, rowNum) {
         <div class="form-grid">
           ${contactFields.map((field) => inputField(field, fields[field] || "", field === "notes" || field === "address", fieldConfidence[field])).join("")}
         </div>
+        ${printedPhonesPanel(card.extraction)}
         ${reviewIssuesNotice(card)}
         <div class="actions review-card-actions">
           <button type="submit" ${busy || card.status === "failed" ? "disabled" : ""}>Save contact</button>
@@ -4183,6 +4203,9 @@ function inputField(field, value, multiline = false, confidence = undefined) {
     secondaryMobileNumber: 'type="tel" inputmode="tel" autocomplete="off"',
     tertiaryMobileNumber: 'type="tel" inputmode="tel" autocomplete="off"',
     officeNumber: 'type="tel" inputmode="tel" autocomplete="off"',
+    additionalMobileNumbers: 'type="tel" inputmode="tel" autocomplete="off"',
+    additionalWhatsappNumbers: 'type="tel" inputmode="tel" autocomplete="off"',
+    faxNumber: 'type="tel" inputmode="tel" autocomplete="off"',
     emailAddress: 'type="email" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false"',
     secondaryEmail: 'type="email" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false"',
     website: 'type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"',
@@ -5496,10 +5519,10 @@ function contactsView() {
         </div>
       </td>
       <td class="col-saved"><span class="saved-name" title="${escapeAttr(savedName)}">${escapeHtml(savedName)}</span></td>
-      <td class="col-mobile cell-text">${escapeHtml(contact.mobileNumber || "")}</td>
+      <td class="col-mobile cell-text">${escapeHtml(listMobile(contact))}</td>
       ${extendedView ? `
-      ${cell(contact.phoneCountryCode)}
-      ${cell(contact.whatsappNumber || waNumber)}
+      ${cell(contact.phoneBook ? (contact.phoneBook.mobiles[0]?.dialCode || "") : contact.phoneCountryCode)}
+      ${cell(waNumber)}
       ${cell(contact.designation)}
       ${cell(contact.emailAddress)}
       ${cell(contact.website)}
@@ -6182,9 +6205,52 @@ function wireAddressesEditor(node) {
   serialise();
 }
 
+// Every number on a saved contact as the server sorted it: each mobile as
+// Indians write it and in +country form, WhatsApp, each office line, fax, and
+// the label or icon the card printed beside it, so it can be checked against
+// the card photo above.
+function phoneBookPanel(contact) {
+  const book = contact.phoneBook;
+  if (!book) return "";
+  const label = (entry) => (entry.label ? `<span class="phone-label">(card: ${escapeHtml(entry.label)})</span>` : "");
+  const rows = [];
+  book.mobiles.forEach((entry, index) => {
+    const alt = entry.international && entry.international !== entry.national ? `<span class="phone-alt">${escapeHtml(entry.international)}</span>` : "";
+    rows.push([index ? `Mobile ${index + 1}` : "Mobile", `${escapeHtml(entry.national || entry.international)}${alt}${label(entry)}`]);
+  });
+  book.whatsapp.forEach((entry, index) => rows.push([index ? `WhatsApp ${index + 1}` : "WhatsApp", `${escapeHtml(entry.international || entry.number)}${label(entry)}`]));
+  book.office.forEach((entry, index) => rows.push([`Office ${index + 1}`, `${escapeHtml(entry.number)}${label(entry)}`]));
+  book.fax.forEach((number) => rows.push(["Fax", escapeHtml(number)]));
+  if (!rows.length) return "";
+  const note = book.mobiles.length
+    ? ""
+    : `<p class="phone-note">No mobile number on this contact - only office or other lines. If the card has a back side, check it for a mobile number.</p>`;
+  return `
+    <section class="phone-panel">
+      <h4>Phone numbers</h4>
+      <dl>${rows.map(([name, value]) => `<dt>${escapeHtml(name)}</dt><dd>${value}</dd>`).join("")}</dl>
+      ${note}
+    </section>`;
+}
+
+// On a card waiting for review: every number exactly as the card prints it,
+// with the label or icon beside it, so the reviewer can see why each one went
+// where it did.
+function printedPhonesPanel(extraction) {
+  const list = Array.isArray(extraction?.printedPhones) ? extraction.printedPhones : [];
+  if (!list.length) return "";
+  const describe = (entry) => [entry.label, entry.icon && entry.icon !== "none" ? `${entry.icon} icon` : "", entry.person ? `for ${entry.person}` : "", entry.handwritten ? "handwritten" : ""].filter(Boolean).join(", ");
+  return `
+    <section class="phone-panel span-3">
+      <h4>Numbers printed on the card</h4>
+      <dl>${list.map((entry) => `<dt>${escapeHtml(entry.number)}</dt><dd>${escapeHtml(describe(entry) || "no label")}</dd>`).join("")}</dl>
+    </section>`;
+}
+
 function showEditContactModal(contact) {
   const formHtml = `
     ${cardPhotoStrip(contact)}
+    ${phoneBookPanel(contact)}
     <form id="editContactForm" class="grid edit-contact-form">
       <div class="form-grid">
         ${contactFields.map((field) => inputField(field, contact[field] || "", field === "notes" || field === "address")).join("")}

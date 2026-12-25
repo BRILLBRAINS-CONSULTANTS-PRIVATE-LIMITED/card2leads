@@ -59,11 +59,14 @@ test("a customer's own CSV: new people are added, a saved number is updated, bad
 
 test("the template has every download column, and a filled-in row keeps them", () => {
   const { planBulkContactUpdate, applyBulkContactImport, buildBulkUpdateWorkbook, IMPORT_TEMPLATE_COLUMNS, EXPORT_COLUMNS_FOR_TEST } = require("../server.js");
-  assert.deepEqual(IMPORT_TEMPLATE_COLUMNS, EXPORT_COLUMNS_FOR_TEST, "same columns as the Excel download");
+  for (const column of EXPORT_COLUMNS_FOR_TEST) assert.ok(IMPORT_TEMPLATE_COLUMNS.includes(column), `the template is missing "${column}"`);
+  // Room for the further numbers a card can carry, as the download has them.
+  for (const column of ["Mobile Number 2", "WhatsApp Number 2", "Office Number 2", "Fax Number"]) assert.ok(IMPORT_TEMPLATE_COLUMNS.includes(column), `the template is missing "${column}"`);
   const values = {
     "Name": "Person Three", "Company Name": "Firm Three", "Mobile Number": "9811122233", "Customer Rating": "4",
     "Business Type": "Retailer; Wholesaler", "Interest": "Gold chains", "Budget": "2 lakh", "Follow-up Date": "15/01/2027",
-    "Special Requirement": "Hallmarked", "Remarks": "Met at stall 4", "Assigned To": "asha", "Event Name": "IIJS 2026"
+    "Special Requirement": "Hallmarked", "Remarks": "Met at stall 4", "Assigned To": "asha", "Event Name": "IIJS 2026",
+    "Mobile Number 2": "9811122244", "Office Number 1": "022 2605 3326", "Office Number 2": "022 2605 3327", "Fax Number": "022 2605 3399"
   };
   const filled = [IMPORT_TEMPLATE_COLUMNS, IMPORT_TEMPLATE_COLUMNS.map((column) => values[column] || "")];
   const db = freshDb();
@@ -83,6 +86,11 @@ test("the template has every download column, and a filled-in row keeps them", (
   assert.equal(saved.followUpDate, "2027-01-15");
   assert.equal(saved.assignedToId, "tm_1");
   assert.equal(saved.assignedToName, "Asha");
+  // Each office column is read into the one office field, and the further
+  // mobile and fax are kept.
+  assert.equal(saved.officeNumber, "02226053326 / 02226053327");
+  assert.equal(saved.additionalMobileNumbers, "9811122244");
+  assert.equal(saved.faxNumber, "022 2605 3399");
 });
 
 test("an old .xls file gets a clear message", () => {

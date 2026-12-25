@@ -6,6 +6,7 @@ const zlib = require("zlib");
 const { URL } = require("url");
 require("dotenv").config();
 const { Pool } = require("pg");
+const phoneRules = require("./phone-rules");
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, "public");
@@ -261,12 +262,18 @@ const googleMobileOAuthStates = new Map();
 // callback failed with "connection state did not match".
 const googleWebOAuthStates = new Map();
 
+// The columns of a download with one of each repeating phone column. A
+// download adds "Mobile Number 2..", "WhatsApp Number 2..", "Office Number
+// 2.." and "Fax Number" only when some contact in it has them (see
+// exportColumnsFor). "Mobile Number" is written the way Indians write it and
+// "Mobile Number (International)" beside it in +country form, for any country.
 const EXPORT_COLUMNS = [
   "Saved Contact Name",
   "Saved Contact Name (Company First)",
   "Name",
   "Name (Original Script)",
   "Mobile Number",
+  "Mobile Number (International)",
   "Country Code",
   "Phone Country",
   "WhatsApp Number",
@@ -278,7 +285,7 @@ const EXPORT_COLUMNS = [
   "Company Name (Original Script)",
   "Designation",
   "Designation (Original Script)",
-  "Office Number",
+  "Office Number 1",
   "Email Address",
   "Secondary Email",
   "Website",
@@ -323,6 +330,11 @@ const EXPORT_COLUMNS = [
   "Message Sent",
   "Created Timestamp"
 ];
+
+// Further phone fields, kept apart from OPTIONAL_FIELDS because those are all
+// written on every save, and an app version that does not send these yet
+// must not blank them.
+const EXTRA_PHONE_FIELDS = Object.freeze(["additionalMobileNumbers", "additionalWhatsappNumbers", "faxNumber"]);
 
 const OPTIONAL_FIELDS = [
   "companyName",
@@ -826,13 +838,42 @@ function whatsappDigits(rawNumber, fallbackCountry = "") {
   return national.startsWith(cc) && national.length > cc.length ? national : `${cc}${national}`;
 }
 
+// ---- Phone numbers: which is a mobile, a landline, a WhatsApp number ----
+// The rules live in phone-rules.js. These read a contact's country from the
+// card itself - the country printed, else its state, else its city - using
+// this file's lists of Indian states and cities.
+function isIndianPlace(state, city) {
+  const stateText = String(state || "").trim();
+  if (stateText) {
+    if (INDIA_STATE_CODES[stateText.toLowerCase()]) return true;
+    const normalized = normalizeIndianState(stateText);
+    if (normalized && INDIA_STATE_CODES[normalized.toLowerCase()]) return true;
+  }
+  return Boolean(String(city || "").trim() && inferStateFromCity(city));
+}
+
+function contactCountryIso(contact = {}) {
+  return phoneRules.resolveCountryIso(contact, isIndianPlace);
+}
+
+// Every number on a contact, sorted into mobiles, WhatsApp, office and fax,
+// each mobile in national and international form. Worked out from the saved
+// fields every time rather than stored, so a contact saved before these rules
+// reads correctly without its record being touched.
+function contactPhoneBook(contact = {}) {
+  return phoneRules.phoneBookFor(contact || {}, { countryIso: contactCountryIso(contact || {}) });
+}
+
 function applyDerivedContactFields(contact) {
   contact.customerRating = normalizeCustomerRating(contact.customerRating);
-  const info = phoneCountryInfo(contact.mobileNumber, contact.country);
-  contact.phoneCountryCode = info.code;
-  contact.phoneCountry = info.name;
-  contact.stateCode = stateCodeFor(contact.state, contact.country, info.iso, contact.city);
-  contact.whatsappNumber = whatsappDigits(contact.whatsappNumber || contact.mobileNumber, contact.country);
+  const book = contactPhoneBook(contact);
+  const main = book.mobiles[0];
+  contact.phoneCountryCode = main ? main.dialCode : "";
+  contact.phoneCountry = main ? main.countryName : "";
+  contact.stateCode = stateCodeFor(contact.state, contact.country, (main && main.country) || book.country, contact.city);
+  // Only ever a mobile: a landline in the mobile field no longer becomes a
+  // WhatsApp number with "91" in front of it.
+  contact.whatsappNumber = book.whatsapp[0] ? book.whatsapp[0].number : "";
   contact.contactDisplayName = buildContactDisplayName(contact);
   return contact;
 }
@@ -2406,10 +2447,17 @@ function normalizePhoneFields(fields = {}) {
     .filter(Boolean)
     .join(" / ");
   normalized.officeNumber = splitPhoneValues(fields.officeNumber)
-    .map(normalizeMobile)
+    .map(normalizeOfficePart)
     .filter(Boolean)
     .join(" / ");
   return normalized;
+}
+
+// An office number keeps its extension apart ("0222611 8565 ext 204"), where
+// stripping everything but digits would glue the two into one wrong number.
+function normalizeOfficePart(value) {
+  const match = /^(.*?\d)\s*(?:ext\.?|extn\.?|extension|x)\s*:?\s*(\d{1,6})$/i.exec(String(value || "").trim());
+  return match ? `${normalizeMobile(match[1])} ext ${match[2]}` : normalizeMobile(value);
 }
 
 function uniqueWarnings(warnings = []) {
@@ -2422,10 +2470,44 @@ function uniqueWarnings(warnings = []) {
   });
 }
 
+// The numbers off a new scan, placed by the phone rules: a landline is never
+// moved into Mobile to fill it, a card with no mobile says so and asks about
+// the back side, and every number found is kept in its own field.
+function applyPhoneRulesToExtraction(extraction) {
+  const { fields, warnings } = phoneRules.phoneFieldsFromExtraction(extraction, { countryIso: contactCountryIso(extraction) });
+  const hadMobile = Boolean(extraction.mobileNumber);
+  Object.assign(extraction, fields);
+  if (extraction.secondaryMobileNumber && Number(extraction.fieldConfidence.secondaryMobileNumber || 0) === 0) {
+    extraction.fieldConfidence.secondaryMobileNumber = extraction.fieldConfidence.mobileNumber || 0;
+  }
+  // The model's confidence was for whatever it put in the field; when the
+  // rules moved a landline out, there is no mobile left to be sure of.
+  if (hadMobile && !extraction.mobileNumber) extraction.fieldConfidence.mobileNumber = 0;
+  extraction.warnings.push(...warnings);
+}
+
 function applyRequiredExtractionFallbacks(extraction = {}) {
   extraction.fieldConfidence = extraction.fieldConfidence || {};
   extraction.warnings = Array.isArray(extraction.warnings) ? extraction.warnings : [];
   normalizeExtractionEmailFields(extraction);
+  if (extraction.phoneRules) {
+    applyPhoneRulesToExtraction(extraction);
+    if (!cleanText(extraction.name) && cleanText(extraction.companyName)) {
+      extraction.name = cleanText(extraction.companyName);
+      extraction.fieldConfidence.name = extraction.fieldConfidence.companyName || 60;
+    }
+    if (extraction.name) {
+      extraction.warnings = extraction.warnings.filter((warning) => !/no contact person name|name was not confidently extracted|contact(?: person)?(?:'s)? name (?:is |was )?(?:not printed|missing)/i.test(warning));
+    }
+    // The model's own note about a missing mobile is replaced by the rules'
+    // one, which says why and asks about the back of the card.
+    extraction.warnings = extraction.warnings.filter((warning) => !/mobile number was not confidently extracted|\bno (?:mobile|phone|contact) number\b|(?:mobile|phone|contact) number (?:is |was )?(?:not printed|missing)/i.test(warning) || /back of the card/i.test(warning));
+    extraction.warnings = uniqueWarnings(extraction.warnings);
+    return extraction;
+  }
+  // Cards read before the phone rules keep exactly the handling they were
+  // read with, so a card still waiting for review is not changed under the
+  // person reviewing it.
   const normalizedPhones = normalizePhoneFields(extraction);
   extraction.mobileNumber = normalizedPhones.mobileNumber;
   extraction.secondaryMobileNumber = normalizedPhones.secondaryMobileNumber;
@@ -3940,6 +4022,10 @@ function withCardImages(db, contact) {
   const purged = Boolean(card?.storagePurgedAt);
   return {
     ...contact,
+    // Every number sorted into mobiles (with their +country form), WhatsApp,
+    // office and fax, with the label printed beside it on the card, for the
+    // contact view. Worked out here, never stored.
+    phoneBook: contactPhoneBook(contact),
     cardImages: {
       front: card && !purged && card.storagePath ? `/api/cards/${card.id}/image` : "",
       back: card && !purged && card.backStoragePath ? `/api/cards/${card.id}/back-image` : "",
@@ -4548,6 +4634,17 @@ function extractionSystemPrompt() {
     "Write phone numbers, emails and websites using Western digits and Latin letters even when the card prints them in another numeral system.",
     "Keep the country dial code in mobileNumber when the card shows one (for example '+971 555805118'). Do not add a dial code that is not printed on the card.",
     "If the card shows a WhatsApp number or a WhatsApp icon next to a number, put that number in whatsappNumber. Leave it blank if no number is specifically marked as WhatsApp.",
+    // Phone numbers are where cards vary most and where wrong placement does
+    // the most harm (a landline sent WhatsApp campaigns, a mobile lost in the
+    // office column). The model lists every number with the evidence beside
+    // it, and the server checks its placement against the digits.
+    "PHONE NUMBERS. Before filling any phone field, find every phone number on the card (front and back, printed or handwritten, in any corner, in the footer, under each person's name) and list each one in phones, in the order printed.",
+    "For each entry in phones: number is the number exactly as printed, including any shorthand such as '2605 3326/7' or '08025537762 / 63'; label is the text printed right next to it, exactly as printed (for example 'M', 'Mob', 'Mobile', 'Cell', 'Tel', 'Ph', 'Phone', 'O', 'Off', 'Office', 'R', 'Res', 'Fax', 'F', 'WhatsApp', 'Toll Free', 'Showroom', 'Factory'), or '' when nothing is printed; icon is the pictogram beside it: 'mobile' for a mobile handset, 'telephone' for a desk telephone or receiver, 'whatsapp' for the WhatsApp logo, 'fax' for a fax machine, 'email' never applies, 'none' when there is no icon; person is the name of the person the number is printed under or beside, or '' when it belongs to the company; handwritten is true when it was written by hand.",
+    "Use the label and icon to decide each number's field: a mobile handset icon or M/Mob/Mobile/Cell means mobile; a desk telephone icon or Tel/O/Off/Office/R/Res/Showroom/Factory means an office line; a fax icon or Fax/F means faxNumber; the WhatsApp logo or the word WhatsApp means it is a WhatsApp number. Check the digits as well: in India a mobile is 10 digits starting with 6, 7, 8 or 9 (sometimes written with +91, 91 or 0 in front), while a landline has an area code starting with 0 (022, 080, 0261...) or is printed as a local number of 6 to 8 digits. When the label and the digits disagree, put the number where the digits say and add a warning naming the number.",
+    "Never put a landline, office, toll-free or fax number in mobileNumber, secondaryMobileNumber, tertiaryMobileNumber or whatsappNumber, even when the card has no mobile number at all. A card with no mobile number keeps mobileNumber blank.",
+    "Write each office number as its own entry in officeNumber separated by ' / ', expanding shorthand into whole numbers: '2605 3326/7' is '2605 3326 / 2605 3327', and '08025537762 / 63 / 64' is '08025537762 / 08025537763 / 08025537764'. Keep an extension with its number ('022 2611 8565 ext 204').",
+    "A person may print several mobiles: the first goes in that person's mobile field and every further mobile of the same person goes in additionalMobileNumbers (for the main person) - never in another person's field. Put every number marked WhatsApp in whatsappNumber (the first) and additionalWhatsappNumbers (the rest).",
+    "A card may list several people of the same company, each with their own designation, email and numbers, in any layout (side by side, one under another, front and back). The most prominent person is name/mobileNumber, the next is secondaryName/secondaryMobileNumber, the third is tertiaryName/tertiaryMobileNumber, and any further people go in additionalPeople. Numbers that belong to the company (the office, the showroom) are office numbers, not any person's mobile.",
     // Pre-filled only where the card actually says so. A wrong guess here is
     // worse than a blank, because the user may not think to check a field that
     // already looks answered.
@@ -4574,11 +4671,16 @@ function extractionUserPrompt() {
   "secondaryMobileNumber": "",
   "tertiaryName": "",
   "tertiaryMobileNumber": "",
+  "additionalMobileNumbers": "",
+  "additionalWhatsappNumbers": "",
+  "additionalPeople": [ { "name": "", "nameNative": "", "designation": "", "emailAddress": "", "mobileNumber": "" } ],
+  "phones": [ { "number": "", "label": "", "icon": "", "person": "", "handwritten": false } ],
   "companyName": "",
   "companyNameNative": "",
   "designation": "",
   "designationNative": "",
   "officeNumber": "",
+  "faxNumber": "",
   "emailAddress": "",
   "secondaryEmail": "",
   "website": "",
@@ -4628,13 +4730,14 @@ function extractionUserPrompt() {
 Rules:
 - Use the person's full visible name for name.
 - If no contact person's name is printed but a company name is visible, use the company name for both name and companyName. Do not leave name blank in this case.
-- Use the primary mobile/cell number for mobileNumber.
-- If mobileNumber would otherwise be blank but any valid contact, telephone, office, or secondary number is visible, put the most prominent number in mobileNumber and keep any remaining numbers in their appropriate secondary or office fields.
-- When two mobile numbers are separated by a slash or similar divider, put the first in mobileNumber and the second in secondaryMobileNumber. Never combine two mobile numbers in mobileNumber.
-- If the card lists more than one person (for example two names, each with their own number), put the most prominent person in name/mobileNumber, the next person in secondaryName/secondaryMobileNumber, and a third person in tertiaryName/tertiaryMobileNumber. Only name is mandatory — leave secondaryName, tertiaryName and their numbers blank when there is only one person. Do not add a warning about multiple people when you have captured them in these fields.
-- Keep phone numbers exactly as visible when uncertain.
-- Put landline/office numbers in officeNumber.
-- If an office number contains a slash-separated alternate number or extension, preserve both in officeNumber separated by " / ".
+- List every phone number on the card in phones first, with its printed label, icon, owner and whether it is handwritten. Leave phones as [] only when the card has no number at all. Delete the example entry in additionalPeople when there is no fourth person.
+- Use the primary mobile/cell number for mobileNumber. Only a mobile number may go in mobileNumber.
+- If the card has no mobile number, leave mobileNumber blank and add the warning "No mobile number on this side of the card". Never move a landline, office, toll-free or fax number into mobileNumber to fill it.
+- When one person prints two mobile numbers, put the first in mobileNumber and the second in secondaryMobileNumber (when there is no second person) or additionalMobileNumbers (when there is). Put a third and further mobile of the same person in additionalMobileNumbers separated by " / ". Never combine two mobile numbers in mobileNumber.
+- If the card lists more than one person (for example two names, each with their own number), put the most prominent person in name/mobileNumber, the next person in secondaryName/secondaryMobileNumber, a third person in tertiaryName/tertiaryMobileNumber, and any further people in additionalPeople. Only name is mandatory — leave secondaryName, tertiaryName, additionalPeople and their numbers blank when there is only one person. Do not add a warning about multiple people when you have captured them in these fields.
+- Keep phone numbers exactly as visible when uncertain, and give them a fieldConfidence below 70 when handwritten.
+- Put landline/office numbers in officeNumber, each whole number separated by " / ", with printed shorthand expanded into whole numbers.
+- Put fax numbers in faxNumber, never in officeNumber or a mobile field.
 - Only put values containing "@" in emailAddress or secondaryEmail. Put domains and URLs without "@" in website, not in email fields.
 - Put the main/primary address in address. If the card prints more than one address (for example a head office and a showroom, or a factory), list each FURTHER address in additionalAddresses as { "type": "", "line": "" }, where type is its printed label if any (Head Office, Branch Office, Showroom, Factory, Registered Office) and line is the full address text. Leave additionalAddresses empty when only one address is printed; never invent an address.
 - confidence must be an integer from 0 to 100.
@@ -4697,6 +4800,16 @@ function normalizeExtraction(raw, collection) {
     cardLanguage: cleanText(raw.cardLanguage),
     cardScript: cleanText(raw.cardScript),
     whatsappNumber: cleanText(raw.whatsappNumber),
+    // Every number as printed, with the label or icon beside it and whose it
+    // is, so the rules can check what the model put in each field; plus the
+    // fields the rules fill when a card has more numbers or people than the
+    // usual three.
+    printedPhones: phoneRules.sanitizePrintedPhones(raw.phones || raw.printedPhones),
+    additionalMobileNumbers: cleanText([].concat(raw.additionalMobileNumbers || []).join(" / ")),
+    additionalWhatsappNumbers: cleanText([].concat(raw.additionalWhatsappNumbers || raw.whatsappNumbers || []).join(" / ")),
+    faxNumber: cleanText([].concat(raw.faxNumber || raw.faxNumbers || []).join(" / ")),
+    additionalPeople: sanitizeAdditionalPeople(raw.additionalPeople),
+    phoneRules: 1,
     // Only kept when the model returned one of the workspace's own choices, so a
     // hallucinated value never lands in a dropdown field. A value the user types
     // under "Other" comes in through the save path instead, which does not
@@ -4737,7 +4850,6 @@ function normalizeExtraction(raw, collection) {
   }
 
   if (!extraction.name) extraction.warnings.push("Name was not confidently extracted. Please enter it before saving.");
-  if (!extraction.mobileNumber) extraction.warnings.push("Mobile Number was not confidently extracted. Please enter it before saving.");
   if (extraction.mobileNumber && !isValidMobile(extraction.mobileNumber)) {
     extraction.warnings.push("Extracted mobile number may be invalid. Please verify before saving.");
   }
@@ -6194,7 +6306,8 @@ async function handleAdminApi(req, res, pathname) {
     const org = db.organisations.find((o) => o.id === clientId);
     if (!org) return error(res, 404, "Client not found.");
     const contacts = db.contacts.filter((c) => c.organisationId === org.id && !c.deletedAt);
-    const rows = [exportColumnsFor(0), ...contacts.map((c) => exportRow(c, 0))];
+    const layout = { ...exportLayoutFor(contacts), extraPeople: 0 };
+    const rows = [exportColumnsFor(layout), ...contacts.map((c) => exportRow(c, layout))];
     const xlsx = buildBulkUpdateWorkbook(rows, contactChoicesFor(org));
     const safeName = String(org.name || "client").replace(/[^A-Za-z0-9 _-]+/g, "").trim() || "client";
     // A download should not fail because the audit write did.
@@ -7475,7 +7588,10 @@ function whatsappResolveRecipients(db, user, body) {
     chosen = orgContacts;
   }
   return chosen
-    .map((contact) => ({ contactId: contact.id, to: whatsappDigits(contact.whatsappNumber || contact.mobileNumber, contact.country), contact }))
+    // Only a WhatsApp number or a mobile, by the phone rules: a landline saved
+    // in the mobile field (common on contacts saved before them) is never sent
+    // a message as "91" + its digits, which can be a stranger's number.
+    .map((contact) => ({ contactId: contact.id, to: contactPhoneBook(contact).whatsapp[0]?.number || "", contact }))
     .filter((recipient) => recipient.to);
 }
 
@@ -10212,9 +10328,9 @@ async function handleApi(req, res, pathname) {
     if (req.method === "GET" && pathname === "/api/contacts/bulk-update.xlsx") {
       if (!rateLimit(req, res, "bulk-update-sheet", 60, 60 * 60 * 1000)) return;
       const url = new URL(req.url, `http://${req.headers.host}`);
-      const { collection, contacts, baseName, exportAll, extraPeopleCount } = exportSelection(db, user, url);
+      const { collection, contacts, baseName, exportAll, layout } = exportSelection(db, user, url);
       const organisation = db.organisations.find((o) => o.id === user.organisationId);
-      const rows = [exportColumnsFor(extraPeopleCount), ...contacts.map((c) => exportRow(c, extraPeopleCount))];
+      const rows = [exportColumnsFor(layout), ...contacts.map((c) => exportRow(c, layout))];
       const xlsx = buildBulkUpdateWorkbook(rows, contactChoicesFor(organisation));
       audit(db, user, "contacts.bulk_update_sheet", "collection", collection?.id || "", { contacts: contacts.length, all: exportAll });
       await saveDb(db);
@@ -10228,7 +10344,8 @@ async function handleApi(req, res, pathname) {
     // contacts that are not saved yet and upload back.
     if (req.method === "GET" && pathname === "/api/contacts/import-template.xlsx") {
       const organisation = db.organisations.find((o) => o.id === user.organisationId);
-      const xlsx = buildBulkUpdateWorkbook([IMPORT_TEMPLATE_COLUMNS], contactChoicesFor(organisation), 1000, ["Mobile Number", ...IMPORT_ONLY_FIELDS.map((spec) => spec.column)]);
+      const editable = IMPORT_TEMPLATE_COLUMNS.filter((column) => IMPORT_ONLY_FIELDS.some((spec) => (spec.columns ? spec.columns.test(column.toLowerCase()) : spec.column === column)));
+      const xlsx = buildBulkUpdateWorkbook([IMPORT_TEMPLATE_COLUMNS], contactChoicesFor(organisation), 1000, ["Mobile Number", ...editable]);
       return send(res, 200, xlsx, {
         "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "Content-Disposition": `attachment; filename="Card2Leads - new contacts template.xlsx"`
@@ -10284,8 +10401,8 @@ async function handleApi(req, res, pathname) {
     if (req.method === "GET" && pathname === "/api/export.xlsx") {
       if (!rateLimit(req, res, "export-xlsx", 60, 60 * 60 * 1000)) return;
       const url = new URL(req.url, `http://${req.headers.host}`);
-      const { collection, contacts, baseName, exportAll, extraPeopleCount } = exportSelection(db, user, url);
-      const rows = [exportColumnsFor(extraPeopleCount), ...contacts.map((c) => exportRow(c, extraPeopleCount))];
+      const { collection, contacts, baseName, exportAll, layout } = exportSelection(db, user, url);
+      const rows = [exportColumnsFor(layout), ...contacts.map((c) => exportRow(c, layout))];
       const xlsx = buildXlsx(rows);
       const fileName = `${baseName}.xlsx`;
       audit(db, user, "excel.downloaded", "collection", collection?.id || "", { contacts: contacts.length, all: exportAll });
@@ -10300,8 +10417,8 @@ async function handleApi(req, res, pathname) {
     if (req.method === "GET" && pathname === "/api/export.csv") {
       if (!rateLimit(req, res, "export-csv", 60, 60 * 60 * 1000)) return;
       const url = new URL(req.url, `http://${req.headers.host}`);
-      const { collection, contacts, baseName, exportAll, extraPeopleCount } = exportSelection(db, user, url);
-      const rows = [exportColumnsFor(extraPeopleCount), ...contacts.map((c) => exportRow(c, extraPeopleCount))];
+      const { collection, contacts, baseName, exportAll, layout } = exportSelection(db, user, url);
+      const rows = [exportColumnsFor(layout), ...contacts.map((c) => exportRow(c, layout))];
       const csv = buildCsv(rows);
       const fileName = `${baseName}.csv`;
       audit(db, user, "csv.downloaded", "collection", collection?.id || "", { contacts: contacts.length, all: exportAll });
@@ -10873,6 +10990,23 @@ function validateContact(fields) {
 // Each is { type, line, primary }; blank lines are dropped, at most one is
 // primary, and the first is treated as primary when none was marked. Accepts a
 // few key spellings so the web form, the app and the extractor can all feed it.
+// A fourth person onwards on one card (the first three have their own
+// fields). Each is saved as a contact of their own, like the second and third.
+function sanitizeAdditionalPeople(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((person) => person && typeof person === "object")
+    .map((person) => ({
+      name: cleanText(person.name).slice(0, 120),
+      nameNative: cleanText(person.nameNative).slice(0, 120),
+      designation: cleanText(person.designation).slice(0, 120),
+      emailAddress: isValidEmail(cleanText(person.emailAddress)) ? cleanText(person.emailAddress) : "",
+      mobileNumber: cleanText([].concat(person.mobileNumber || person.mobileNumbers || []).join(" / ")).slice(0, 120)
+    }))
+    .filter((person) => person.name)
+    .slice(0, 10);
+}
+
 function sanitizeAddresses(list) {
   let primaryTaken = false;
   const cleaned = (Array.isArray(list) ? list : [])
@@ -10911,6 +11045,14 @@ function cleanContactFields(fields) {
   // client that does not know the field never clears it, and existing contacts
   // that never had one keep it absent. The single `address` field is untouched.
   if (Array.isArray(normalizedFields.addresses)) cleaned.addresses = sanitizeAddresses(normalizedFields.addresses);
+  // The further numbers a card can carry (a person's third mobile, more
+  // WhatsApp numbers, fax) and the numbers exactly as printed. Set only when
+  // the client sends them, like addresses, so a save from an app version that
+  // does not know them yet never clears them.
+  for (const field of EXTRA_PHONE_FIELDS) {
+    if (field in (fields || {})) cleaned[field] = cleanText([].concat(fields[field] || []).join(" / ")).slice(0, 300);
+  }
+  if (Array.isArray(fields?.printedPhones)) cleaned.printedPhones = phoneRules.sanitizePrintedPhones(fields.printedPhones);
   // Only set when the client actually sent one, so an ordinary save never
   // writes an empty override and pins the contact to a blank name.
   const savedNameOverride = String(fields?.savedName || "").trim();
@@ -11000,7 +11142,10 @@ function expandCardPeople(fields) {
   if (secondaryName) { primary.secondaryName = ""; primary.secondaryMobileNumber = ""; }
   if (tertiaryName) { primary.tertiaryName = ""; primary.tertiaryMobileNumber = ""; }
 
-  const extraFor = (name, mobile) => ({
+  const additionalPeople = (Array.isArray(source.additionalPeople) ? source.additionalPeople : []).filter((person) => String(person?.name || "").trim());
+  if (additionalPeople.length) primary.additionalPeople = [];
+
+  const extraFor = (name, mobile, extra = {}) => ({
     ...source,
     name: String(name || "").trim(),
     mobileNumber: String(mobile || "").trim(),
@@ -11017,44 +11162,52 @@ function expandCardPeople(fields) {
     secondaryMobileNumber: "",
     tertiaryName: "",
     tertiaryMobileNumber: "",
+    // The primary's own further mobiles and WhatsApp numbers are theirs; the
+    // office and fax numbers belong to the business and are shared.
+    additionalMobileNumbers: "",
+    additionalWhatsappNumbers: "",
+    whatsappNumber: "",
+    additionalPeople: [],
     // The saved-name the user confirmed describes the primary card holder;
     // applying it to every split contact would name them all the same.
-    savedName: ""
+    savedName: "",
+    ...extra
   });
 
   const people = [primary];
   if (secondaryName) people.push(extraFor(secondaryName, source.secondaryMobileNumber));
   if (tertiaryName) people.push(extraFor(tertiaryName, source.tertiaryMobileNumber));
+  for (const person of additionalPeople) {
+    people.push(extraFor(person.name, person.mobileNumber, {
+      nameNative: String(person.nameNative || "").trim(),
+      designation: String(person.designation || "").trim(),
+      emailAddress: String(person.emailAddress || "").trim()
+    }));
+  }
 
-  // One person can also print several of their own numbers. Each becomes its own
-  // contact so every number is reachable, identical apart from a "no.1"/"no.2"
-  // suffix on the name. A person with a single number is left untouched.
-  const expanded = [];
-  for (const person of people) {
+  // A person who prints several mobiles stays one contact: the first is the
+  // mobile, the second the secondary mobile and the rest further mobiles,
+  // each its own column in the export. (Until December 2026 each number was
+  // saved as a separate "no.1" / "no.2" contact.)
+  const expanded = people.map((person) => {
     const numbers = [];
     const seenNumbers = new Set();
     // Both fields can hold several numbers printed with a slash, so split each.
-    for (const candidate of [...splitPhoneValues(person.mobileNumber), ...splitPhoneValues(person.secondaryMobileNumber)]) {
+    for (const candidate of [...splitPhoneValues(person.mobileNumber), ...splitPhoneValues(person.secondaryName ? "" : person.secondaryMobileNumber), ...splitPhoneValues(person.additionalMobileNumbers)]) {
       const value = String(candidate || "").trim();
       const key = normalizeMobile(value);
       if (!value || !key || seenNumbers.has(key)) continue;
       seenNumbers.add(key);
       numbers.push(value);
     }
-    if (numbers.length <= 1) {
-      expanded.push(person);
-      continue;
-    }
-    const personName = String(person.name || "").trim();
-    numbers.forEach((number, index) => {
-      expanded.push({
-        ...person,
-        name: personName ? `${personName} no.${index + 1}` : personName,
-        mobileNumber: number,
-        secondaryMobileNumber: ""
-      });
-    });
-  }
+    if (numbers.length <= 1) return person;
+    return {
+      ...person,
+      mobileNumber: numbers[0],
+      secondaryMobileNumber: person.secondaryName ? person.secondaryMobileNumber : numbers[1],
+      additionalMobileNumbers: numbers.slice(person.secondaryName ? 1 : 2).join(" / ")
+    };
+  });
 
   // Never let two produced contacts collide on the same normalised number.
   const seen = new Set();
@@ -11070,7 +11223,10 @@ async function saveContactFromFields(res, db, user, card, fields) {
   // Multiple named people on one card fan out into separate contacts, each
   // merging (fill-blanks) against any existing number instead of blocking, so
   // the save never fails and the same business links every person.
-  const people = expandCardPeople(fields);
+  // The review form has no fields for a fourth person onwards; they come from
+  // the scan, so saving a reviewed card still saves every person on it.
+  const withPeople = Array.isArray(fields?.additionalPeople) ? fields : { ...fields, additionalPeople: card?.extraction?.additionalPeople || [] };
+  const people = expandCardPeople(withPeople);
   if (people.length > 1) {
     const savedContacts = [];
     for (const person of people) {
@@ -11082,7 +11238,9 @@ async function saveContactFromFields(res, db, user, card, fields) {
     return send(res, 201, { contact: savedContacts[0], contacts: savedContacts, split: savedContacts.length });
   }
 
-  const cleaned = cleanContactFields(fields);
+  // One person: their numbers as expandCardPeople placed them (several
+  // mobiles in the mobile, second and further-mobile fields).
+  const cleaned = cleanContactFields(people[0] || fields);
   const normalizedMobileNumber = normalizeMobile(cleaned.mobileNumber);
   const duplicate = normalizedMobileNumber
     ? db.contacts.find((c) =>
@@ -11178,6 +11336,9 @@ function saveContactRecord(db, user, card, fields, options = {}) {
     // Additional addresses: the review screen's edits win; otherwise any extra
     // addresses the scan found on the card are kept.
     addresses: (Array.isArray(cleaned.addresses) && cleaned.addresses.length) ? cleaned.addresses : (card.extraction?.addresses || []),
+    // The numbers as the card printed them, with their labels and icons, so
+    // the contact view can show why each number is where it is.
+    printedPhones: (Array.isArray(cleaned.printedPhones) && cleaned.printedPhones.length) ? cleaned.printedPhones : phoneRules.sanitizePrintedPhones(card.extraction?.printedPhones),
     // Scan date: an explicit value wins, then the event's default; left blank it
     // falls back to the real scan time (createdAt) wherever it is shown.
     scanDate: cleaned.scanDate || collection.scanDate || ""
@@ -11201,7 +11362,7 @@ function saveContactRecord(db, user, card, fields, options = {}) {
 // Notes are the exception: they're appended, so earlier remarks survive.
 function mergeContactRecord(db, user, card, existing, cleaned) {
   const filled = [];
-  for (const field of OPTIONAL_FIELDS) {
+  for (const field of [...OPTIONAL_FIELDS, ...EXTRA_PHONE_FIELDS]) {
     if (field === "notes") continue;
     const incoming = String(cleaned[field] ?? "").trim();
     if (!incoming || String(existing[field] ?? "").trim()) continue;
@@ -11230,27 +11391,88 @@ function mergeContactRecord(db, user, card, existing, cleaned) {
   return { ok: true, contact: existing, merged: true, filledFields: filled };
 }
 
-function exportRow(contact, extraPeopleCount = 0) {
-  const phone = phoneCountryInfo(contact.mobileNumber, contact.country);
-  const stateCode = String(contact.stateCode || "").trim() || stateCodeFor(contact.state, contact.country, phone.iso, contact.city);
+// How many of each repeating column a sheet carries. A download sizes these
+// to its contacts (exportLayoutFor); a Google Sheet is appended to one row at
+// a time, so it has a fixed layout and anything beyond it is joined into the
+// last column of its kind rather than lost.
+const BASE_EXPORT_LAYOUT = Object.freeze({ mobiles: 1, whatsapp: 1, office: 1, fax: 0, extraPeople: 0 });
+const SHEET_EXPORT_LAYOUT = Object.freeze({ mobiles: 3, whatsapp: 2, office: 3, fax: 1, extraPeople: 0 });
+
+function exportLayout(layout) {
+  if (layout && typeof layout === "object") return { ...BASE_EXPORT_LAYOUT, ...layout };
+  return { ...BASE_EXPORT_LAYOUT, extraPeople: Number(layout) || 0 };
+}
+
+// The people a row carries beyond its own: further people printed on the same
+// card that were kept on this contact, then the other people of the same
+// business when the one-row-per-business rule is on.
+function exportExtraPeople(contact) {
+  return [...(Array.isArray(contact.additionalPeople) ? contact.additionalPeople : []), ...(contact.extraPeople || [])];
+}
+
+function exportLayoutFor(contacts) {
+  const layout = { ...BASE_EXPORT_LAYOUT };
+  for (const contact of contacts) {
+    const book = contactPhoneBook(contact);
+    layout.mobiles = Math.max(layout.mobiles, book.mobiles.length);
+    layout.whatsapp = Math.max(layout.whatsapp, book.whatsapp.length);
+    layout.office = Math.max(layout.office, book.office.length);
+    layout.fax = Math.max(layout.fax, book.fax.length ? 1 : 0);
+    layout.extraPeople = Math.max(layout.extraPeople, exportExtraPeople(contact).length);
+  }
+  return layout;
+}
+
+// A person's own number as Indians write it, for the columns that hold
+// another person's mobile.
+function nationalNumbers(text, countryIso) {
+  return phoneRules.expandShorthand(phoneRules.splitPhoneText(text))
+    .map((piece) => {
+      const entry = phoneRules.classifyNumber(piece, countryIso);
+      if (!entry) return "";
+      return entry.iso && entry.iso !== "IN" && entry.international ? entry.international : entry.national;
+    })
+    .filter(Boolean)
+    .join(" / ");
+}
+
+// `count` values from a list: one per column, with anything past the last
+// column joined into it so a fixed-width sheet never drops a number.
+function spread(values, count) {
+  if (count <= 0) return [];
+  const cells = values.slice(0, count);
+  if (values.length > count) cells[count - 1] = values.slice(count - 1).join(" / ");
+  while (cells.length < count) cells.push("");
+  return cells;
+}
+
+function exportRow(contact, layoutOrCount = 0) {
+  const layout = exportLayout(layoutOrCount);
+  const book = contactPhoneBook(contact);
+  const iso = contactCountryIso(contact);
+  const main = book.mobiles[0] || null;
+  const stateCode = String(contact.stateCode || "").trim() || stateCodeFor(contact.state, contact.country, (main && main.country) || book.country, contact.city);
   const row = [
     googleContactDisplayName(contact),
     buildCompanyFirstDisplayName(contact),
     contact.name,
     contact.nameNative,
-    contact.mobileNumber,
-    contact.phoneCountryCode || phone.code,
-    contact.phoneCountry || phone.name,
-    contact.whatsappNumber || whatsappDigits(contact.mobileNumber, contact.country),
+    main ? main.national : "",
+    main ? main.international : "",
+    main ? main.dialCode : "",
+    main ? main.countryName : "",
+    book.whatsapp[0] ? book.whatsapp[0].number : "",
     contact.secondaryName,
-    contact.secondaryMobileNumber,
+    // Another person's mobile. A nameless second number is this person's own
+    // and goes in Mobile Number 2 instead.
+    contact.secondaryName ? nationalNumbers(contact.secondaryMobileNumber, iso) : "",
     contact.tertiaryName,
-    contact.tertiaryMobileNumber,
+    nationalNumbers(contact.tertiaryMobileNumber, iso),
     contact.companyName,
     contact.companyNameNative,
     contact.designation,
     contact.designationNative,
-    contact.officeNumber,
+    book.office[0] ? book.office[0].number : "",
     contact.emailAddress,
     contact.secondaryEmail,
     contact.website,
@@ -11303,18 +11525,28 @@ function exportRow(contact, extraPeopleCount = 0) {
     contact.messageSentAt ? "Yes" : "No",
     contact.createdAt
   ];
-  // Spliced in at the same place as the headers. Every row is padded to the same
-  // width; a row that simply stopped early would leave Excel reading the next
-  // row's values into these columns.
-  if (extraPeopleCount) {
-    const extras = contact.extraPeople || [];
-    const cells = [];
-    for (let index = 0; index < extraPeopleCount; index += 1) {
-      cells.push(extras[index]?.name || "", extras[index]?.mobileNumber || "");
-    }
-    row.splice(EXTRA_PEOPLE_AT, 0, ...cells);
+  // The repeating columns are filled by name, in whatever order the headers
+  // put them, and every row comes out exactly as wide as the header row; a row
+  // that stopped early would leave Excel reading the next row's values into
+  // these columns.
+  const values = new Map(EXPORT_COLUMNS.map((column, index) => [column, row[index]]));
+  // A further mobile has no international column of its own, so a foreign one
+  // keeps its country code.
+  const ownNumber = (entry) => (entry.country && entry.country !== "IN" && entry.international) ? entry.international : entry.national;
+  spread(book.mobiles.slice(1).map(ownNumber), layout.mobiles - 1).forEach((value, index) => values.set(`Mobile Number ${index + 2}`, value));
+  spread(book.whatsapp.slice(1).map((entry) => entry.number), layout.whatsapp - 1).forEach((value, index) => values.set(`WhatsApp Number ${index + 2}`, value));
+  spread(book.office.map((entry) => entry.number), layout.office).forEach((value, index) => values.set(`Office Number ${index + 1}`, value));
+  if (layout.fax) values.set("Fax Number", book.fax.join(" / "));
+  const extras = exportExtraPeople(contact);
+  for (let index = 0; index < layout.extraPeople; index += 1) {
+    values.set(`Additional Contact ${index + 1} Name`, extras[index]?.name || "");
+    values.set(`Additional Contact ${index + 1} Mobile`, nationalNumbers(extras[index]?.mobileNumber, iso));
   }
-  return row.map(safeSpreadsheetValue);
+  // Raw values: the Excel file stores every cell as text, so nothing in it
+  // can run as a formula. CSV and Google Sheets add their own guard
+  // (csvSafeValue, safeSpreadsheetValue), because the apostrophe the old guard
+  // put in front of "+91..." ended up inside the numbers clients imported.
+  return exportColumnsFor(layout).map((column) => (values.has(column) ? values.get(column) : ""));
 }
 
 // Remarks normally already includes the voice comment, because applyVoiceFields
@@ -11399,19 +11631,26 @@ function extraPeopleHeaders(extraPeopleCount) {
   return headers;
 }
 
-// The extra-people columns only exist when some row has extras, so a client with
-// no multi-person cards still gets exactly the spreadsheet they had before.
-function exportColumnsFor(extraPeopleCount) {
-  if (!extraPeopleCount) return [...EXPORT_COLUMNS];
-  return [
-    ...EXPORT_COLUMNS.slice(0, EXTRA_PEOPLE_AT),
-    ...extraPeopleHeaders(extraPeopleCount),
-    ...EXPORT_COLUMNS.slice(EXTRA_PEOPLE_AT)
-  ];
+// The repeating columns only exist when some row needs them, so a client
+// whose cards carry one number of each kind gets one column of each.
+function exportColumnsFor(layoutOrCount) {
+  const layout = exportLayout(layoutOrCount);
+  const columns = [];
+  for (const column of EXPORT_COLUMNS) {
+    if (column === "Company Name") columns.push(...extraPeopleHeaders(layout.extraPeople));
+    columns.push(column);
+    if (column === "Mobile Number (International)") for (let n = 2; n <= layout.mobiles; n += 1) columns.push(`Mobile Number ${n}`);
+    if (column === "WhatsApp Number") for (let n = 2; n <= layout.whatsapp; n += 1) columns.push(`WhatsApp Number ${n}`);
+    if (column === "Office Number 1") {
+      for (let n = 2; n <= layout.office; n += 1) columns.push(`Office Number ${n}`);
+      if (layout.fax) columns.push("Fax Number");
+    }
+  }
+  return columns;
 }
 
 function maxExtraPeople(contacts) {
-  return contacts.reduce((most, contact) => Math.max(most, (contact.extraPeople || []).length), 0);
+  return contacts.reduce((most, contact) => Math.max(most, exportExtraPeople(contact).length), 0);
 }
 
 // The row a business keeps: most complete wins, earliest scanned breaks a tie so
@@ -11647,7 +11886,9 @@ function exportSelection(db, user, url) {
 
   const stamp = new Date().toISOString().slice(0, 10);
   const baseName = `${nameParts.map(slug).filter(Boolean).join("_")}_contacts_${stamp}`;
-  return { collection, contacts, baseName, exportAll, assigneeId, extraPeopleCount: maxExtraPeople(contacts) };
+  // The repeating columns (further mobiles, WhatsApp, office numbers, people)
+  // sized to the contacts in this download.
+  return { collection, contacts, baseName, exportAll, assigneeId, extraPeopleCount: maxExtraPeople(contacts), layout: exportLayoutFor(contacts) };
 }
 
 function selectedExportIds(url) {
@@ -11837,9 +12078,14 @@ function assertGoogleWritePolicy(url, options = {}) {
 }
 
 function contactToGooglePerson(contact) {
-  const phoneNumbers = [contact.mobileNumber, contact.secondaryMobileNumber, contact.officeNumber]
-    .filter(Boolean)
-    .map((value, index) => ({ value: String(value), type: index === 2 ? "work" : "mobile" }));
+  // Sorted by the phone rules: mobiles in +country form so they dial from
+  // anywhere, each office number its own work line, as Indians write it.
+  const book = contactPhoneBook(contact);
+  const phoneNumbers = [
+    ...book.mobiles.map((entry) => ({ value: entry.international || entry.national, type: "mobile" })),
+    ...book.office.map((entry) => ({ value: entry.number, type: "work" })),
+    ...book.fax.map((number) => ({ value: number, type: "workFax" }))
+  ];
   const emailAddresses = [contact.emailAddress, contact.secondaryEmail]
     .filter(Boolean)
     .map((value, index) => ({ value: String(value), type: index ? "other" : "work" }));
@@ -12065,11 +12311,31 @@ async function createGoogleSpreadsheet(accessToken, title) {
   };
 }
 
+// A Google Sheet keeps one fixed set of columns, because rows are appended to
+// it one at a time as contacts are saved.
+const GOOGLE_SHEET_COLUMNS = Object.freeze(exportColumnsFor(SHEET_EXPORT_LAYOUT));
+
+// Phone columns go to Sheets as text: entered as typed, "+91 ..." would be read
+// as a formula and "022 ..." would lose its leading 0. Sheets keeps the
+// apostrophe out of the cell's value. Every other column keeps the formula
+// guard.
+function isPhoneColumn(column) {
+  return /^(Mobile Number|WhatsApp Number|Office Number|Fax Number|Secondary Mobile Number|Tertiary Mobile Number|Country Code)\b|^Additional Contact \d+ Mobile$/.test(String(column || ""));
+}
+
+function googleSheetRow(contact) {
+  return exportRow(contact, SHEET_EXPORT_LAYOUT).map((value, index) => {
+    const text = value == null ? "" : String(value);
+    if (isPhoneColumn(GOOGLE_SHEET_COLUMNS[index])) return text ? `'${text}` : "";
+    return safeSpreadsheetValue(text);
+  });
+}
+
 async function writeGoogleHeaders(accessToken, spreadsheetId) {
-  const lastColumn = columnName(EXPORT_COLUMNS.length);
+  const lastColumn = columnName(GOOGLE_SHEET_COLUMNS.length);
   await googleApi(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Contacts!A1:${lastColumn}1?valueInputOption=RAW`, {
     method: "PUT",
-    body: JSON.stringify({ values: [EXPORT_COLUMNS] })
+    body: JSON.stringify({ values: [GOOGLE_SHEET_COLUMNS] })
   });
 }
 
@@ -12084,16 +12350,14 @@ async function validateGoogleHeaders(accessToken, spreadsheetId) {
 }
 
 async function rewriteGoogleContacts(accessToken, collection, contacts) {
-  const lastColumn = columnName(EXPORT_COLUMNS.length);
+  const lastColumn = columnName(GOOGLE_SHEET_COLUMNS.length);
   await googleApi(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${collection.spreadsheetId}/values/Contacts!A:ZZ:clear`, {
     method: "POST",
     body: JSON.stringify({})
   });
   await googleApi(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${collection.spreadsheetId}/values/Contacts!A1:${lastColumn}${contacts.length + 1}?valueInputOption=USER_ENTERED`, {
     method: "PUT",
-    // Not contacts.map(exportRow): map passes the index as exportRow's second
-    // argument (extraPeopleCount), which pushed row N 2×N cells to the right.
-    body: JSON.stringify({ values: [EXPORT_COLUMNS, ...contacts.map((contact) => exportRow(contact))] })
+    body: JSON.stringify({ values: [GOOGLE_SHEET_COLUMNS, ...contacts.map((contact) => googleSheetRow(contact))] })
   });
 }
 
@@ -12105,17 +12369,17 @@ function syncedRowFromRange(range) {
 async function appendGoogleContact(accessToken, collection, contact) {
   const data = await googleApi(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${collection.spreadsheetId}/values/Contacts!A1:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, {
     method: "POST",
-    body: JSON.stringify({ values: [exportRow(contact)] })
+    body: JSON.stringify({ values: [googleSheetRow(contact)] })
   });
   return syncedRowFromRange(data.updates?.updatedRange) || collection.nextSheetRow || 2;
 }
 
 async function updateGoogleContact(accessToken, collection, contact) {
   const row = Number(contact.sheetRow);
-  const lastColumn = columnName(EXPORT_COLUMNS.length);
+  const lastColumn = columnName(GOOGLE_SHEET_COLUMNS.length);
   await googleApi(accessToken, `https://sheets.googleapis.com/v4/spreadsheets/${collection.spreadsheetId}/values/Contacts!A${row}:${lastColumn}${row}?valueInputOption=USER_ENTERED`, {
     method: "PUT",
-    body: JSON.stringify({ values: [exportRow(contact)] })
+    body: JSON.stringify({ values: [googleSheetRow(contact)] })
   });
   return row;
 }
@@ -12127,7 +12391,7 @@ async function syncCollectionToGoogle(db, user, collection) {
   const accessToken = await googleAccessToken(db, user, GOOGLE_SHEETS_SCOPE);
   const contacts = db.contacts.filter((c) => c.organisationId === user.organisationId && c.collectionId === collection.id && !c.deletedAt);
   const currentHeaders = await validateGoogleHeaders(accessToken, collection.spreadsheetId);
-  const schemaChanged = currentHeaders.length !== EXPORT_COLUMNS.length || EXPORT_COLUMNS.some((header, index) => currentHeaders[index] !== header);
+  const schemaChanged = currentHeaders.length !== GOOGLE_SHEET_COLUMNS.length || GOOGLE_SHEET_COLUMNS.some((header, index) => currentHeaders[index] !== header);
   if (schemaChanged) {
     await rewriteGoogleContacts(accessToken, collection, contacts);
     contacts.forEach((contact, index) => {
@@ -12331,8 +12595,15 @@ function serveFinalIllustration(req, res, pathname) {
   return serveIllustrationFromDirectory(res, pathname, /^\/illustrations-final\//, FINAL_ILLUSTRATION_DIR);
 }
 
+// The first row is the header. Phone columns are written as they are, so a
+// CRM importing the file gets "+91 98241 30007" and not "'+91 98241 30007";
+// they only ever hold digits, spaces, "+" and "ext", which nothing reads as a
+// formula. Every other cell keeps the guard against formula injection.
 function buildCsv(rows) {
-  const csv = rows.map((row) => row.map(csvCell).join(",")).join("\r\n");
+  const header = rows[0] || [];
+  const csv = rows
+    .map((row, rowIndex) => row.map((value, index) => csvCell(rowIndex === 0 || isPhoneColumn(header[index]) ? value : safeSpreadsheetValue(value))).join(","))
+    .join("\r\n");
   return Buffer.from(`\ufeff${csv}\r\n`, "utf8");
 }
 
@@ -12358,14 +12629,25 @@ function buildVcf(contacts) {
       `FN:${vCardEscape(displayName)}`,
       `N:${vCardEscape(displayName)};;;;`
     ];
-    if (contact.mobileNumber) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.mobileNumber)}`);
-    if (contact.secondaryMobileNumber) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.secondaryMobileNumber)}`);
-    if (contact.tertiaryMobileNumber) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.tertiaryMobileNumber)}`);
-    // A WhatsApp number is usually the mobile again; only a different one is
-    // worth a second phone line.
+    // Sorted by the phone rules, so a landline saved in the mobile field is
+    // filed as a work number, and each office number is a line of its own.
+    const book = contactPhoneBook(contact);
     const digitsOf = (value) => String(value || "").replace(/\D/g, "").slice(-10);
-    if (contact.whatsappNumber && digitsOf(contact.whatsappNumber) !== digitsOf(contact.mobileNumber)) lines.push(`TEL;TYPE=CELL:${vCardEscape(contact.whatsappNumber)}`);
-    if (contact.officeNumber) lines.push(`TEL;TYPE=WORK:${vCardEscape(contact.officeNumber)}`);
+    const written = new Set();
+    const tel = (type, number) => {
+      const key = digitsOf(number);
+      if (!number || !key || written.has(key)) return;
+      written.add(key);
+      lines.push(`TEL;TYPE=${type}:${vCardEscape(number)}`);
+    };
+    book.mobiles.forEach((entry) => tel("CELL", entry.international || entry.national));
+    if (contact.secondaryName) splitPhoneValues(contact.secondaryMobileNumber).forEach((number) => tel("CELL", number));
+    splitPhoneValues(contact.tertiaryMobileNumber).forEach((number) => tel("CELL", number));
+    // A WhatsApp number is usually the mobile again; only a different one is
+    // worth a phone line of its own.
+    book.whatsapp.forEach((entry) => tel("CELL", entry.international || entry.number));
+    book.office.forEach((entry) => tel("WORK", entry.number));
+    book.fax.forEach((number) => tel("FAX,WORK", number));
     if (contact.emailAddress) lines.push(`EMAIL;TYPE=INTERNET,WORK:${vCardEscape(contact.emailAddress)}`);
     if (contact.secondaryEmail) lines.push(`EMAIL;TYPE=INTERNET:${vCardEscape(contact.secondaryEmail)}`);
     if (contact.companyName) lines.push(`ORG:${vCardEscape(contact.companyName)}`);
@@ -12497,14 +12779,16 @@ const BULK_UPDATE_KEY_COLUMN = "Contact ID";
 // State Code are left out for the same reason: the export fills them in from
 // the mobile number and the city when the contact has none stored, so reading
 // them back would count as an edit on every row of an untouched sheet.
+// Office Number N and Mobile Number 2.. are left out for the same reason since
+// December 2026: the export sorts and reformats every number by the phone
+// rules (a landline out of the mobile field, shorthand expanded, 0 in front),
+// so they rarely match the stored text even when nobody touched them.
 const BULK_UPDATE_FIELDS = [
   { column: "Name", field: "name", renames: true },
   { column: "Name (Original Script)", field: "nameNative" },
   { column: "Company Name", field: "companyName", renames: true },
   { column: "Company Name (Original Script)", field: "companyNameNative" },
   { column: "Designation", field: "designation" },
-  { column: "Office Number", field: "officeNumber" },
-  { column: "Secondary Mobile Number", field: "secondaryMobileNumber" },
   { column: "Email Address", field: "emailAddress" },
   { column: "Secondary Email", field: "secondaryEmail" },
   { column: "Website", field: "website" },
@@ -12780,7 +13064,7 @@ const MAX_IMPORT_ROWS = 5000;
 // The blank template has exactly the columns of the Excel download, so one
 // layout serves both ways: a filled-in template and a downloaded export can
 // both be uploaded.
-const IMPORT_TEMPLATE_COLUMNS = [...EXPORT_COLUMNS];
+const IMPORT_TEMPLATE_COLUMNS = exportColumnsFor(SHEET_EXPORT_LAYOUT);
 
 // Columns read only for a new contact. On a saved contact they are left to the
 // app (the export composes Remarks, and fills WhatsApp from the mobile), but a
@@ -12789,6 +13073,13 @@ const IMPORT_TEMPLATE_COLUMNS = [...EXPORT_COLUMNS];
 // code, scan date, voice note, message sent, created - are not read.
 const IMPORT_ONLY_FIELDS = [
   { column: "WhatsApp Number", field: "whatsappNumber" },
+  // The repeating phone columns, read into one field each. "Office Number"
+  // alone is the heading sheets had before December 2026.
+  { column: "Office Number 1", field: "officeNumber", columns: /^office number(?: \d+)?$/ },
+  { column: "Mobile Number 2", field: "additionalMobileNumbers", columns: /^mobile number \d+$/ },
+  { column: "WhatsApp Number 2", field: "additionalWhatsappNumbers", columns: /^whatsapp number \d+$/ },
+  { column: "Fax Number", field: "faxNumber", columns: /^fax number$/ },
+  { column: "Secondary Mobile Number", field: "secondaryMobileNumber" },
   { column: "Secondary Name", field: "secondaryName" },
   { column: "Tertiary Name", field: "tertiaryName" },
   { column: "Tertiary Mobile Number", field: "tertiaryMobileNumber" },
@@ -12850,8 +13141,10 @@ function importHeaders(headerRow) {
 // Null when the row carries nothing to add at all.
 function importRowFields(row, present, mobileIndex, importOnly = []) {
   const fields = {};
-  for (const { spec, index } of [...present, ...importOnly]) {
-    const text = cleanText(row[index]);
+  for (const { spec, index, indexes } of [...present, ...importOnly]) {
+    const text = indexes
+      ? indexes.map((at) => cleanText(row[at]).replace(/^'/, "")).filter(Boolean).join(" / ")
+      : cleanText(row[index]);
     if (!text) continue;
     if (spec.multi) fields[spec.field] = toChoiceList(text);
     else if (spec.rating) fields[spec.field] = normalizeCustomerRating(text);
@@ -12936,9 +13229,13 @@ function planBulkContactUpdate(db, user, buffer, choices) {
     else byNameCompany.set(nameKey, contact);
   }
 
+  // A spec with `columns` reads every column whose heading matches it (Office
+  // Number 1, Office Number 2...) into the one field, " / " between them.
   const importOnly = IMPORT_ONLY_FIELDS
-    .map((spec) => ({ spec, index: columnFor(spec.column) }))
-    .filter((entry) => entry.index >= 0);
+    .map((spec) => (spec.columns
+      ? { spec, indexes: header.map((cell, index) => (spec.columns.test(cell) ? index : -1)).filter((index) => index >= 0) }
+      : { spec, index: columnFor(spec.column) }))
+    .filter((entry) => (entry.indexes ? entry.indexes.length : entry.index >= 0));
   const plan = { updates: [], additions: [], unchanged: 0, notFound: [], problems: [], blankRows: 0, columns: present.map((entry) => entry.spec.column) };
   const seen = new Map();
   const newRowFor = new Map();
@@ -13139,7 +13436,10 @@ function worksheetXml(rows) {
     }).join("");
     return `<row r="${r + 1}">${cells}</row>`;
   }).join("");
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="${EXPORT_COLUMNS.length}" width="22" customWidth="1"/></cols><sheetData>${body}</sheetData><autoFilter ref="A1:${columnName(EXPORT_COLUMNS.length)}${Math.max(rows.length, 1)}"/></worksheet>`;
+  // As wide as the header row: a download carries as many phone columns as
+  // its contacts need, so the filter must reach the last one.
+  const width = Math.max((rows[0] || []).length, 1);
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="${width}" width="22" customWidth="1"/></cols><sheetData>${body}</sheetData><autoFilter ref="A1:${columnName(width)}${Math.max(rows.length, 1)}"/></worksheet>`;
 }
 
 function columnName(index) {
@@ -13292,6 +13592,11 @@ module.exports = {
   deriveOverallConfidence,
   exportRemarks,
   exportRow,
+  exportColumnsFor,
+  exportLayoutFor,
+  googleSheetRow,
+  GOOGLE_SHEET_COLUMNS,
+  contactPhoneBook,
   findCollectionForUser,
   foldLedgerRows,
   googleContactDisplayName,

@@ -88,7 +88,9 @@ test("VCF export packages exhibition contacts for phone import", () => {
   // Display name follows the default saved-name format,
   // state.exhibition.name.company.city (buildContactDisplayName).
   assert.match(vcf, /FN:IIJS 2026\.Riya Shah\.ABC Jewels/);
-  assert.match(vcf, /TEL;TYPE=CELL:\+91 98765 43210/);
+  // In +country form, whatever shape it was saved in, so it dials from abroad.
+  assert.match(vcf, /TEL;TYPE=CELL:\+919876543210/);
+  assert.match(vcf, /TEL;TYPE=CELL:\+919988765432/);
   assert.match(vcf, /ORG:ABC Jewels/);
   assert.match(vcf, /September mein follow up karna hai/);
   assert.match(vcf, /Exhibition: IIJS 2026 - 18 Jul 2026/);
@@ -313,6 +315,9 @@ test("missing mandatory contact fields cap overall confidence", () => {
   assert.equal(value, 35);
 });
 
+// Mobiles printed in the office field are sorted out of it by the phone rules:
+// the first is the mobile, the next one the second mobile, and the office
+// field keeps only real office lines.
 test("company and any available phone number fill missing required contact fields without repeated warnings", () => {
   const extraction = normalizeExtraction({
     name: "",
@@ -331,8 +336,9 @@ test("company and any available phone number fill missing required contact field
 
   assert.equal(extraction.name, "DMYANSHI FASHION");
   assert.equal(extraction.companyName, "DMYANSHI FASHION");
-  assert.equal(extraction.mobileNumber, "+917021667405");
-  assert.equal(extraction.officeNumber, "+919920671818");
+  assert.equal(extraction.mobileNumber, "7021667405");
+  assert.equal(extraction.secondaryMobileNumber, "9920671818");
+  assert.equal(extraction.officeNumber, "");
   assert.deepEqual(extraction.warnings, []);
 });
 
@@ -976,7 +982,11 @@ test("the export carries every contact-detail field under the right heading", ()
   const cell = (name) => row[BULK_EXPORT_COLUMNS.indexOf(name)];
   assert.equal(cell("Secondary Name"), "Amit");
   assert.equal(cell("Tertiary Name"), "Neha");
-  assert.equal(cell("Tertiary Mobile Number"), "'+919800000002");
+  // As Indians write it, and with no apostrophe: the xlsx stores every cell as
+  // text, so nothing needs guarding there.
+  assert.equal(cell("Tertiary Mobile Number"), "9800000002");
+  assert.equal(cell("Mobile Number"), "9876543210");
+  assert.equal(cell("Mobile Number (International)"), "+919876543210");
   assert.equal(cell("Designation (Original Script)"), "प्रबंधक");
   assert.equal(cell("City (Original Script)"), "मुंबई");
   assert.equal(cell("State (Original Script)"), "महाराष्ट्र");
@@ -1008,11 +1018,9 @@ test("an edited copy of the ordinary export updates the right contacts", () => {
   const grid = [BULK_EXPORT_COLUMNS.slice(), ...contacts.map((c) => bulkExportRow(c, 0).map((cell) => String(cell == null ? "" : cell)))];
   const header = grid[0];
   const at = (name) => header.indexOf(name);
-  // The export guards against spreadsheet formula injection by prefixing any
-  // cell that starts with = + - or @, so a phone number comes back as
-  // "'+9198...". Matching strips everything that is not a digit, so the row
-  // still finds its contact.
-  assert.equal(grid[1][at("Mobile Number")], "'+919825011111");
+  // The download writes the mobile as Indians write it; the contact was saved
+  // as "+9198...". Matching compares digits, so the row still finds it.
+  assert.equal(grid[1][at("Mobile Number")], "9825011111");
 
   grid[1][at("Industry")] = "Jewellery Industry";
   grid[1][at("Business Type")] = "Jewellery Retailer; Karigar";

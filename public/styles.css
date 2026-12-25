@@ -8777,6 +8777,55 @@ strong {
   color: var(--muted);
 }
 
+/* Every number on the card, sorted, with what the card prints beside it. */
+.phone-panel {
+  margin: 0 0 18px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-muted, rgba(0, 0, 0, 0.02));
+}
+
+.phone-panel h4 {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.phone-panel dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 14px;
+  margin: 0;
+}
+
+.phone-panel dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.phone-panel dd {
+  margin: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.phone-panel .phone-alt,
+.phone-panel .phone-label {
+  color: var(--muted);
+  font-size: 12px;
+  margin-left: 6px;
+}
+
+.phone-panel .phone-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .card-photo-row {
   display: flex;
   gap: 12px;
