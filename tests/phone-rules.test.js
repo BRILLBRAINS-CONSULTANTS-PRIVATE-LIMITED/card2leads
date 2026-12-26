@@ -101,6 +101,21 @@ test("Dalichand: every landline goes to the office columns, none gets 91", () =>
   assert.deepEqual(book.office.map((o) => o.number), ["26053326", "26053327", "26661891", "66976491"]);
 });
 
+// As the app actually saved it (screenshot, 2026-12-26): "Tel.: 2605 3326/7"
+// split into Mobile 26053326 and an Office field starting with the bare "7",
+// and a WhatsApp number made by putting 91 in front of the landline.
+test("Dalichand as saved before the rules: the stray 7 is read against the landline in Mobile", () => {
+  const book = phoneBookFor({
+    mobileNumber: "26053326",
+    whatsappNumber: "9126053326",
+    officeNumber: "7 / 26461891 / 66976491",
+    city: "Mumbai", state: "Maharashtra"
+  }, { countryIso: "IN" });
+  assert.deepEqual(book.mobiles, []);
+  assert.deepEqual(book.whatsapp, [], "9126053326 is 91 + the landline");
+  assert.deepEqual(book.office.map((o) => o.number), ["26053326", "26053327", "26461891", "66976491"]);
+});
+
 test("a mobile in the office column moves to the mobiles; the landline stays", () => {
   const book = phoneBookFor({ mobileNumber: "9824130007", officeNumber: "0261 2345678 / 98250 12345" }, { countryIso: "IN" });
   assert.deepEqual(book.mobiles.map((m) => m.national), ["9824130007", "9825012345"]);

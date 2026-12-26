@@ -337,21 +337,29 @@ function phoneBookFor(contact = {}, { countryIso = "" } = {}) {
   // Landlines found among the mobiles go after the printed office numbers, so
   // Office Number 1 is the one the card itself gave as the office line.
   const demoted = [];
+  let lastDemotedPiece = "";
   const mobileText = [contact.mobileNumber, contact.secondaryName ? "" : contact.secondaryMobileNumber, contact.additionalMobileNumbers];
   for (const piece of expandShorthand(splitPhoneText(mobileText))) {
     const entry = classifyNumber(piece, countryIso);
     if (!entry) { if (/\d/.test(piece)) dropped.push(piece); continue; }
-    if (entry.kind === "landline" || entry.kind === "tollfree") take(demoted, entry);
+    if (entry.kind === "landline" || entry.kind === "tollfree") { take(demoted, entry); lastDemotedPiece = piece; }
     else if (entry.kind === "unknown" && entry.digits.length < 7) {
-      if (entry.digits.length >= 5) take(demoted, entry); else dropped.push(piece);
+      if (entry.digits.length >= 5) { take(demoted, entry); lastDemotedPiece = piece; } else dropped.push(piece);
     } else take(mobiles, entry);
   }
-  for (const piece of expandShorthand(splitPhoneText(contact.officeNumber))) {
+  // Cards saved before these rules: "Tel.: 2605 3326/7" was split with
+  // 26053326 in Mobile and the "7" left at the start of Office. That "7" is the
+  // ending of the landline in Mobile, so it is read against it (26053327) and
+  // that pair leads the office numbers, as it did on the card.
+  const officePieces = splitPhoneText(contact.officeNumber);
+  const continuesMobile = Boolean(lastDemotedPiece && officePieces.length && officePieces[0].replace(/\D/g, "").length < 5 && !EXTENSION_RE.test(officePieces[0]));
+  if (continuesMobile) office.push(...demoted);
+  for (const piece of expandShorthand(continuesMobile ? [lastDemotedPiece, ...officePieces] : officePieces)) {
     const entry = classifyNumber(piece, countryIso);
     if (!entry) { if (/\d/.test(piece)) dropped.push(piece); continue; }
     if (entry.kind === "mobile") take(mobiles, entry); else take(office, entry);
   }
-  office.push(...demoted);
+  if (!continuesMobile) office.push(...demoted);
   for (const piece of expandShorthand(splitPhoneText(contact.faxNumber))) {
     const entry = classifyNumber(piece, countryIso);
     if (entry) take(fax, entry);
