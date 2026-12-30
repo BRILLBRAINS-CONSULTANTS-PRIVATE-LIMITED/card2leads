@@ -4,7 +4,9 @@ const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
 const { URL } = require("url");
-require("dotenv").config();
+// From the app's own folder, not wherever the process was started from: a
+// restart from another directory used to find no .env, so no DATABASE_URL.
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 const { Pool } = require("pg");
 const phoneRules = require("./phone-rules");
 
@@ -909,7 +911,16 @@ async function ensureStorage() {
   fs.mkdirSync(path.join(STORAGE_DIR, "cards"), { recursive: true });
   fs.mkdirSync(path.join(STORAGE_DIR, "voice_notes"), { recursive: true });
 
-  if (DATABASE_URL) {
+  // With a database configured, the app never runs without it. On 29 Dec 2026
+  // the server restarted while Postgres could not be reached, quietly started
+  // on the near-empty local file instead, and for seven hours every client saw
+  // an empty account and nobody could sign in - the data was in Postgres the
+  // whole time. Now it keeps retrying (Postgres is often a few seconds behind
+  // the app after a reboot) and, if it still cannot connect, stops with an
+  // error so pm2 starts it again, rather than serving the wrong data. Only
+  // ALLOW_LOCAL_FALLBACK=true (a developer's laptop) brings the old fallback back.
+  const attempts = Math.max(1, Number(process.env.PG_CONNECT_ATTEMPTS) || 24);
+  for (let attempt = 1; DATABASE_URL; attempt += 1) {
     try {
       pgPool = new Pool({
         connectionString: DATABASE_URL,
@@ -931,9 +942,19 @@ async function ensureStorage() {
       console.log("Storage: PostgreSQL");
       return;
     } catch (err) {
-      if (process.env.NODE_ENV === "production") throw err;
+      const failed = pgPool;
       pgPool = null;
-      console.warn(`PostgreSQL unavailable; using local JSON fallback for development. ${err.message}`);
+      if (failed) failed.end().catch(() => {});
+      if (process.env.ALLOW_LOCAL_FALLBACK === "true" && process.env.NODE_ENV !== "production") {
+        console.warn(`PostgreSQL unavailable; using local JSON fallback for development. ${err.message}`);
+        break;
+      }
+      if (attempt >= attempts) {
+        console.error(`PostgreSQL unavailable after ${attempts} attempts; refusing to start without it. ${err.message}`);
+        throw err;
+      }
+      console.warn(`PostgreSQL not reachable yet (attempt ${attempt} of ${attempts}): ${err.message}. Retrying in 5 seconds.`);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
     }
   }
 
@@ -7746,7 +7767,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "list-delta-2026-12-10",
+        build: "phone-rules-pg-guard-2026-12-30",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
