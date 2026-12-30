@@ -9,6 +9,7 @@ const { URL } = require("url");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
 const { Pool } = require("pg");
 const phoneRules = require("./phone-rules");
+const opsAlert = require("./ops-alert");
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, "public");
@@ -940,6 +941,9 @@ async function ensureStorage() {
       const businessCodesChanged = syncBusinessCodes(dbCache);
       if (retentionChanged || exhibitionAssignmentsChanged || locationsChanged || extractionFallbacksChanged || displayNamesChanged || classificationChanged || businessCodesChanged) await saveDb(dbCache);
       console.log("Storage: PostgreSQL");
+      opsAlert.resolve("database-startup", "Card2Leads is connected to the database again", [
+        `The server started and connected to PostgreSQL (attempt ${attempt}). Clients can sign in and see their data.`
+      ]).catch(() => {});
       return;
     } catch (err) {
       const failed = pgPool;
@@ -948,6 +952,15 @@ async function ensureStorage() {
       if (process.env.ALLOW_LOCAL_FALLBACK === "true" && process.env.NODE_ENV !== "production") {
         console.warn(`PostgreSQL unavailable; using local JSON fallback for development. ${err.message}`);
         break;
+      }
+      // A few seconds' wait is normal after a reboot; past that, tell someone.
+      if (attempt === Math.min(3, attempts)) {
+        await opsAlert.raise("database-startup", "Card2Leads cannot reach its database - the site is down", [
+          "The server is starting but cannot connect to PostgreSQL, so it is NOT serving the site (clients see an error page, not empty data). It keeps retrying.",
+          `Error: ${err.message}`,
+          "On the VPS: pg_lsclusters (is 16/main online?), then pm2 logs card2leads --lines 50.",
+          "You will get a second email when it connects again."
+        ]);
       }
       if (attempt >= attempts) {
         console.error(`PostgreSQL unavailable after ${attempts} attempts; refusing to start without it. ${err.message}`);
@@ -6011,6 +6024,38 @@ async function runMaintenance() {
   await expireCustomAllowances();
 }
 
+// Once a minute, check the database still answers while the app runs. Three
+// misses in a row (Postgres stopped, disk full, ...) email the team; the
+// first answer after that emails that it is fine again.
+let databaseWatchMisses = 0;
+async function checkDatabaseOnce() {
+  if (!pgPool) return;
+  try {
+    await Promise.race([
+      pgPool.query("select 1"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("no answer within 10 seconds")), 10000).unref())
+    ]);
+    if (databaseWatchMisses >= 3) {
+      await opsAlert.resolve("database-runtime", "Card2Leads database is answering again", ["PostgreSQL is answering again and the site is working."]);
+    }
+    databaseWatchMisses = 0;
+  } catch (err) {
+    databaseWatchMisses += 1;
+    if (databaseWatchMisses === 3) {
+      await opsAlert.raise("database-runtime", "Card2Leads database stopped answering", [
+        "The app is running but PostgreSQL has not answered for 3 minutes. Clients cannot load or save data.",
+        `Error: ${err.message}`,
+        "On the VPS: pg_lsclusters, then df -h (is the disk full?), then pm2 logs card2leads --lines 50."
+      ]);
+    }
+  }
+}
+
+function scheduleDatabaseWatch() {
+  const timer = setInterval(() => checkDatabaseOnce().catch(() => {}), 60 * 1000);
+  if (typeof timer.unref === "function") timer.unref();
+}
+
 function scheduleMaintenance() {
   const timer = setInterval(() => runMaintenance().catch((err) => console.error("[maintenance] failed:", err.stack || err)), DELETION_WORKER_INTERVAL_MS);
   if (typeof timer.unref === "function") timer.unref();
@@ -7760,6 +7805,9 @@ async function whatsappRelayWebhook(rawBuffer, signatureHeader) {
 async function handleApi(req, res, pathname) {
   if (req.method === "GET" && pathname === "/api/health") {
     try {
+      // A database is configured but the app is not using it: report the site
+      // as down, so an uptime monitor alerts instead of seeing "ok".
+      if (DATABASE_URL && !pgPool) throw new Error("not connected to PostgreSQL");
       if (pgPool) await pgPool.query("SELECT 1");
       return send(res, 200, {
         status: "ok",
@@ -12769,6 +12817,7 @@ if (require.main === module) {
         console.log(`Card2Leads running at http://${HOST || "localhost"}:${PORT}`);
         scheduleQueueProcessing();
         scheduleMaintenance();
+        scheduleDatabaseWatch();
       });
     })
     .catch((err) => {
