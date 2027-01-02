@@ -863,8 +863,31 @@ function contactCountryIso(contact = {}) {
 // each mobile in national and international form. Worked out from the saved
 // fields every time rather than stored, so a contact saved before these rules
 // reads correctly without its record being touched.
+//
+// Working the numbers out is the costly part of listing contacts (about half a
+// millisecond a contact, with the full phone-number library), and it used to
+// be redone for every contact on every list, delta and export, on the one
+// thread every request shares: 1.5 seconds a list at 5,000 contacts, with
+// every other customer waiting. The result depends only on the fields below,
+// so it is remembered per contact until one of them changes. Every caller only
+// reads the book it is given.
+const PHONE_BOOK_FIELDS = [
+  "mobileNumber", "secondaryName", "secondaryMobileNumber", "additionalMobileNumbers", "officeNumber",
+  "faxNumber", "whatsappNumber", "additionalWhatsappNumbers", "printedPhones", "country", "state", "city", "postalCode"
+];
+const PHONE_BOOK_CACHE_MAX = 200000;
+const phoneBookCache = new Map(); // contact id -> { key, book }
 function contactPhoneBook(contact = {}) {
-  return phoneRules.phoneBookFor(contact || {}, { countryIso: contactCountryIso(contact || {}) });
+  const record = contact || {};
+  const compute = () => phoneRules.phoneBookFor(record, { countryIso: contactCountryIso(record) });
+  if (!record.id) return compute();
+  const key = JSON.stringify(PHONE_BOOK_FIELDS.map((field) => record[field] ?? null));
+  const held = phoneBookCache.get(record.id);
+  if (held && held.key === key) return held.book;
+  const book = compute();
+  if (phoneBookCache.size >= PHONE_BOOK_CACHE_MAX) phoneBookCache.delete(phoneBookCache.keys().next().value);
+  phoneBookCache.set(record.id, { key, book });
+  return book;
 }
 
 function applyDerivedContactFields(contact) {
@@ -1068,11 +1091,33 @@ function readDb(organisationId) {
     return copy;
   }
   const source = normalizeDb(dbCache || {});
-  const inScope = scopeFilter(source, organisationId);
+  let inScope = null;
   const copy = {};
+  // Each workspace table is copied the first time the request touches it, not
+  // up front. Most requests read a user, a session or the workspace record and
+  // never a contact, yet each used to copy every contact and card the
+  // workspace has (about 0.3 seconds a request at 5,000 contacts, with every
+  // other request waiting). The copy is made from `source`, the state when
+  // this request began, so a table first touched later - even at save time -
+  // is the same snapshot the save's base describes. Saves never change those
+  // arrays in place (a save builds new ones), so the snapshot cannot drift.
+  // Assigning a table (db.contacts = ...) simply replaces it, as before.
   for (const key of DB_TABLES) {
-    const rows = SCOPED_TABLES.has(key) ? source[key].filter((row) => inScope(key, row)) : source[key];
-    copy[key] = JSON.parse(JSON.stringify(rows));
+    let rows;
+    let ready = false;
+    const produce = () => {
+      if (SCOPED_TABLES.has(key)) {
+        if (!inScope) inScope = scopeFilter(source, organisationId);
+        return JSON.parse(JSON.stringify(source[key].filter((row) => inScope(key, row))));
+      }
+      return JSON.parse(JSON.stringify(source[key]));
+    };
+    Object.defineProperty(copy, key, {
+      enumerable: true,
+      configurable: true,
+      get() { if (!ready) { rows = produce(); ready = true; } return rows; },
+      set(next) { rows = next; ready = true; }
+    });
   }
   copy[DB_BASE] = committedRowSigs;
   copy[DB_SCOPE] = organisationId;
@@ -4049,10 +4094,14 @@ function retentionDays(policy) {
 // The card photo a contact came from, front and back, as the browser needs it:
 // a URL only while the file is still on disk, plus the date it went, so the
 // screen can say "kept until" rather than show a broken image.
-function withCardImages(db, contact) {
-  const card = contact.sourceCardId
-    ? db.cards.find((c) => c.id === contact.sourceCardId && c.organisationId === contact.organisationId)
+// `cardsById` (optional): the cards already indexed by id, for a whole list.
+// Without it each contact searched every card, which made a list cost
+// contacts x cards (20 million checks at 5,000 contacts and 4,000 cards).
+function withCardImages(db, contact, cardsById = null) {
+  const found = contact.sourceCardId
+    ? (cardsById ? cardsById.get(contact.sourceCardId) : db.cards.find((c) => c.id === contact.sourceCardId))
     : null;
+  const card = found && found.organisationId === contact.organisationId ? found : null;
   const purged = Boolean(card?.storagePurgedAt);
   return {
     ...contact,
@@ -7815,7 +7864,7 @@ async function handleApi(req, res, pathname) {
         // Bump BUILD on each deploy. If /api/health shows this value the new
         // server.js is live; a small uptimeSeconds confirms the pm2 restart
         // actually happened (a git pull alone does not restart the process).
-        build: "phone-rules-pg-guard-2026-12-30",
+        build: "segments-scale-2027-01-02",
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: now()
       });
@@ -9018,8 +9067,11 @@ async function handleApi(req, res, pathname) {
         organisation.updatedAt = now();
         await saveDb(db);
       }
-      const contacts = db.contacts.filter((c) => c.organisationId === user.organisationId && !c.deletedAt);
-      const cards = db.cards.filter((c) => c.organisationId === user.organisationId);
+      // Counted from the shared state: only read, and touching db.contacts or
+      // db.cards would copy the whole workspace on every app refresh.
+      const live = normalizeDb(dbCache || db);
+      const contacts = live.contacts.filter((c) => c.organisationId === user.organisationId && !c.deletedAt);
+      const cards = live.cards.filter((c) => c.organisationId === user.organisationId);
       return send(res, 200, {
         activeCollection: active,
         collections,
@@ -9606,13 +9658,21 @@ async function handleApi(req, res, pathname) {
       // the primary card holder first.
       const contactsByCard = new Map();
       if (REVIEW_KEEPS_SAVED_CARDS) {
-        for (const contact of db.contacts) {
+        // Only read (a few fields are copied out below), so from the shared
+        // state: touching db.contacts would copy every contact the workspace
+        // has just to list its cards.
+        for (const contact of normalizeDb(dbCache || db).contacts) {
           if (contact.organisationId !== user.organisationId || contact.deletedAt || !contact.sourceCardId) continue;
           if (!contactsByCard.has(contact.sourceCardId)) contactsByCard.set(contact.sourceCardId, []);
           contactsByCard.get(contact.sourceCardId).push(contact);
         }
       }
-      const cards = db.cards
+      // Read from the shared state too: the app asks for this list every second
+      // or so while cards are being read, and copying every card first cost a
+      // third of a second a time on a big workspace. Nothing here changes a
+      // card: publicCard builds a new object, and the one function handed a
+      // card (the saved-name preview) gets a private copy of it.
+      const cards = normalizeDb(dbCache || db).cards
         .filter((c) => c.organisationId === user.organisationId && !c.deletedAt && !hidden.includes(c.status))
         .map((c) => {
           const card = publicCard(c);
@@ -9639,7 +9699,10 @@ async function handleApi(req, res, pathname) {
             // company-equals-person rule subtly wrong. Built by the same two
             // functions the save itself uses, in the same order, so the two can
             // never drift apart.
-            card.proposedSavedName = proposedSavedNameFor(c, collectionById.get(c.collectionId));
+            card.proposedSavedName = proposedSavedNameFor(
+              { organisationId: c.organisationId, extraction: c.extraction ? JSON.parse(JSON.stringify(c.extraction)) : null },
+              collectionById.get(c.collectionId)
+            );
           }
           return card;
         });
@@ -9960,12 +10023,20 @@ async function handleApi(req, res, pathname) {
     if (req.method === "GET" && pathname === "/api/contacts") {
       const url = new URL(req.url, `http://${req.headers.host}`);
       const query = String(url.searchParams.get("q") || "").toLowerCase();
-      let contacts = db.contacts.filter((c) => c.organisationId === user.organisationId && !c.deletedAt);
+      // Read straight from the shared state, not this request's copy: listing
+      // changes nothing (every item sent is a new object built by
+      // withCardImages, and the filter, search and sort only read), so copying
+      // every contact and card of the workspace first was pure cost - the
+      // largest part of a list for a big workspace.
+      const live = normalizeDb(dbCache || db);
+      let contacts = live.contacts.filter((c) => c.organisationId === user.organisationId && !c.deletedAt);
       if (query) {
         contacts = contacts.filter((c) => contactMatchesQuery(c, query));
       }
-      contacts.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      return sendList(req, res, `contacts|${query}`, "contacts", contacts.map((contact) => withCardImages(db, contact)));
+      contacts.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+      const cardsById = new Map();
+      for (const card of live.cards) if (card.organisationId === user.organisationId) cardsById.set(card.id, card);
+      return sendList(req, res, `contacts|${query}`, "contacts", contacts.map((contact) => withCardImages(db, contact, cardsById)));
     }
 
     if (req.method === "GET" && pathname === "/api/team") {
@@ -13811,6 +13882,7 @@ module.exports = {
   invoiceFinancialYear,
   EXPORT_COLUMNS,
   contactMatchesQuery,
+  contactPhoneBook,
   BULK_UPDATE_FIELDS,
   signHandoff,
   verifyHandoff,

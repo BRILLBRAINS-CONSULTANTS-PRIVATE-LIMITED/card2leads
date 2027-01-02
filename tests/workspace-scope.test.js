@@ -192,3 +192,45 @@ test("requests are given the right copy", async () => {
   assert.equal(requestDataScope(req(null), "/api/auth/login"), "\u0000no-workspace");
   assert.equal(requestDataScope(req(cookieFor("ses_scope_a")), "/api/auth/logout"), "\u0000no-workspace");
 });
+
+// Tables are copied on first use, not up front. A table first read after
+// another request has saved must still show the state this request began
+// with, and saving it must keep that other request's change.
+test("a table first read after another save is the snapshot the request began with", async () => {
+  await seed();
+  const slow = readDb("org_a"); // touches nothing yet
+  const other = readDb("org_a");
+  byId(other.contacts, "a1").name = "Saved elsewhere first";
+  await saveDb(other);
+
+  assert.equal(byId(slow.contacts, "a1").name, "Person a1", "the late copy is the state when the request began");
+  byId(slow.contacts, "a2").name = "Mine";
+  await saveDb(slow);
+  const after = getDb();
+  assert.equal(byId(after.contacts, "a1").name, "Saved elsewhere first", "the other request's save is kept");
+  assert.equal(byId(after.contacts, "a2").name, "Mine");
+  assert.deepEqual(ids(after.contacts.filter((row) => row.organisationId === "org_b")), ["b2", "b1"], "other workspaces untouched");
+});
+
+test("a copy whose workspace tables were never read saves without touching them", async () => {
+  await seed();
+  const copy = readDb("org_a");
+  byId(copy.users, "usr_a").name = "Renamed";
+  const other = readDb("org_a");
+  byId(other.contacts, "a2").name = "Edited elsewhere";
+  await saveDb(other);
+  await saveDb(copy);
+  const after = getDb();
+  assert.equal(byId(after.users, "usr_a").name, "Renamed");
+  assert.equal(byId(after.contacts, "a2").name, "Edited elsewhere");
+  assert.deepEqual(ids(after.contacts), ["b2", "a2", "b1", "a1"], "order kept");
+});
+
+test("assigning a whole table on a copy replaces it, as before", async () => {
+  await seed();
+  const copy = readDb("org_a");
+  copy.contacts = copy.contacts.filter((row) => row.id !== "a2");
+  assert.deepEqual(ids(copy.contacts), ["a1"]);
+  await saveDb(copy);
+  assert.deepEqual(ids(getDb().contacts), ["b2", "b1", "a1"]);
+});

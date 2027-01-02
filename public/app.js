@@ -5369,9 +5369,18 @@ function wireSegmentsBar(node) {
   }
 }
 
+// Contact rows drawn per page. Building every row at once - about 55 elements
+// each - took 12 seconds and 280,000 elements at 5,000 contacts, and the same
+// again on every filter change. Selection, "select all", the counts and every
+// export still cover all matching contacts, not just the rows drawn.
+const CONTACT_PAGE = 100;
+
 function contactsView() {
   const filters = state.contactFilters || { ...EMPTY_CONTACT_FILTERS };
   const visibleContacts = state.contacts.filter((contact) => contactPassesFilters(contact, filters));
+  const pageKey = `${JSON.stringify(filters)}|${state.contactSearchQuery || ""}`;
+  if (state.contactPageKey !== pageKey) { state.contactPageKey = pageKey; state.contactRowsShown = CONTACT_PAGE; }
+  const shownContacts = visibleContacts.slice(0, state.contactRowsShown || CONTACT_PAGE);
   const exhibitionNames = [...new Set(state.contacts.map((contact) => contact.exhibitionName).filter(Boolean))].sort();
   const cityNames = [...new Set(state.contacts.map((contact) => contact.city).filter(Boolean))].sort();
   const stateNames = [...new Set(state.contacts.map((contact) => contact.state).filter(Boolean))].sort();
@@ -5744,7 +5753,19 @@ function contactsView() {
     exportSlot.appendChild(wrapper.firstElementChild);
   }
   const tbody = node.querySelector(".c2l-tbody");
-  if (tbody) tbody.innerHTML = visibleContacts.map((contact) => {
+  if (tbody && visibleContacts.length > shownContacts.length) {
+    const remaining = visibleContacts.length - shownContacts.length;
+    const more = document.createElement("div");
+    more.className = "contacts-more";
+    more.innerHTML = `<span class="muted">Showing ${shownContacts.length} of ${visibleContacts.length}</span><button type="button" class="secondary" data-contacts-more>Show ${Math.min(CONTACT_PAGE, remaining)} more</button>`;
+    const table = tbody.closest("table");
+    (table?.parentElement || tbody.parentElement).insertAdjacentElement("afterend", more);
+    more.querySelector("[data-contacts-more]").addEventListener("click", () => {
+      state.contactRowsShown = (state.contactRowsShown || CONTACT_PAGE) + CONTACT_PAGE;
+      render();
+    });
+  }
+  if (tbody) tbody.innerHTML = shownContacts.map((contact) => {
     const initials = contactInitials(contact.name);
     const synced = contact.googleContactsSyncStatus === "synced";
     const syncFailed = contact.googleContactsSyncStatus === "failed";

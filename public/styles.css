@@ -9058,3 +9058,7 @@ button.segment-action.danger { color: var(--danger); }
 .segment-name-field span { font-size: 13px; font-weight: 500; }
 .segment-name-field input { padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
 .segment-name-summary { margin: 8px 0 0; font-size: 13px; }
+
+/* Contacts table: rows are drawn a page at a time. */
+.contacts-more { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 14px 0 6px; }
+.contacts-more .muted { font-size: 13px; }
