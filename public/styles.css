@@ -9036,3 +9036,25 @@ strong {
 .upload-done h4 { margin: 6px 0 0; font-size: 17px; }
 .upload-done p { margin: 0; font-size: 13px; }
 .upload-done button { margin-top: 14px; min-width: 140px; }
+
+/* ---- Saved segments (Contacts): named filters, one tap to apply ---- */
+.segments-bar { margin: 12px 0 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-alt); }
+.segments-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.segments-label { margin-right: 4px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.segments-hint { font-size: 13px; }
+button.segment-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border: 1px solid #d0d5dd; border-radius: 999px; background: #fff; color: var(--ink); font-size: 13px; }
+button.segment-chip:hover { border-color: var(--purple); }
+button.segment-chip.active { border-color: var(--purple); background: var(--purple); color: #fff; }
+.segment-count { min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--purple-soft); color: var(--purple-strong); font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
+button.segment-chip.active .segment-count { background: rgba(255, 255, 255, .22); color: #fff; }
+button.segment-save { padding: 5px 12px; border: 1px dashed var(--purple); border-radius: 999px; background: transparent; color: var(--purple-strong); font-size: 13px; }
+.segment-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 13px; }
+.segment-actions-title { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.segment-actions-buttons { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.segment-action, button.segment-action { display: inline-flex; align-items: center; padding: 5px 10px; border: 1px solid #d0d5dd; border-radius: 6px; background: #fff; color: var(--ink); font-size: 13px; font-weight: 500; text-decoration: none; }
+.segment-action:hover { border-color: var(--accent); }
+button.segment-action.danger { color: var(--danger); }
+.segment-name-field { display: grid; gap: 6px; margin-top: 8px; }
+.segment-name-field span { font-size: 13px; font-weight: 500; }
+.segment-name-field input { padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
+.segment-name-summary { margin: 8px 0 0; font-size: 13px; }

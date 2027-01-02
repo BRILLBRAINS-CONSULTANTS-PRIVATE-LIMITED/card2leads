@@ -5076,9 +5076,10 @@ document.addEventListener("keydown", (event) => {
   toggleDictation(button);
 });
 
-function contactsView() {
-  const filters = state.contactFilters || { exhibition: "", assignee: "", city: "", state: "", messaged: "", industry: "", businessType: "", customerStatus: "", salutation: "", eventType: "", leadSource: "", country: "", businessSpecialisation: "", dateAdded: "", eventDate: "", rating: "", anp: "", zone: "", gstNumber: "", grade: "", authorized: "", prospect: "" };
-  const visibleContacts = state.contacts.filter((contact) => {
+// The on-screen filters (not the search box, which the server applies). Shared
+// by the list and the saved segments, so a segment's count is the list it opens.
+function contactPassesFilters(contact, filters) {
+  {
     if (filters.exhibition && (contact.exhibitionName || "") !== filters.exhibition) return false;
     if (filters.assignee === "__unassigned" && contact.assignedToId) return false;
     if (filters.assignee && filters.assignee !== "__unassigned" && contact.assignedToId !== filters.assignee) return false;
@@ -5109,7 +5110,268 @@ function contactsView() {
     if (filters.authorized && (contact.authorized || "") !== filters.authorized) return false;
     if (filters.prospect && (contact.prospect || "") !== filters.prospect) return false;
     return true;
+  }
+}
+
+const EMPTY_CONTACT_FILTERS = Object.freeze({ exhibition: "", assignee: "", city: "", state: "", messaged: "", industry: "", businessType: "", customerStatus: "", salutation: "", eventType: "", leadSource: "", country: "", businessSpecialisation: "", dateAdded: "", eventDate: "", rating: "", anp: "", zone: "", gstNumber: "", grade: "", authorized: "", prospect: "" });
+
+// ---- Saved segments ----
+// A segment is a named set of the filters above ("A grade customers", "5 star
+// in Mumbai"), saved on the workspace for everyone on it. Picking one sets
+// those filters, so the list, the counts and every download follow it; the
+// server resolves the same filters for a segment's download and its Google
+// Sheet, so whoever matches today is who you get.
+const SEGMENT_FILTER_LABELS = {
+  exhibition: "Exhibition", assignee: "Assigned to", city: "City", state: "State", country: "Country",
+  dateAdded: "Added", eventDate: "Event date", messaged: "WhatsApp", industry: "Industry",
+  businessType: "Business type", businessSpecialisation: "Specialisation", customerStatus: "Customer status",
+  salutation: "Salutation", eventType: "Event type", leadSource: "Lead source", rating: "Rating",
+  anp: "ANP", zone: "Zone", gstNumber: "GST", grade: "Grade", authorized: "Authorized",
+  prospect: "Prospect", search: "Search"
+};
+
+function savedSegments() {
+  return state.overview?.segments || state.overview?.organisation?.segments || [];
+}
+
+function setSavedSegments(list) {
+  state.overview = { ...(state.overview || {}), segments: list };
+  if (state.overview.organisation) state.overview.organisation = { ...state.overview.organisation, segments: list };
+}
+
+function currentSegmentFilters() {
+  const filters = state.contactFilters || {};
+  const out = {};
+  Object.keys(EMPTY_CONTACT_FILTERS).forEach((key) => { if (filters[key]) out[key] = String(filters[key]); });
+  const search = String(state.contactSearchQuery || "").trim();
+  if (search) out.search = search;
+  return out;
+}
+
+function sameSegmentFilters(a, b) {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  return [...keys].every((key) => String(a?.[key] || "") === String(b?.[key] || ""));
+}
+
+function segmentFilterValueLabel(key, value) {
+  if (key === "assignee") return value === "__unassigned" ? "Unassigned" : (state.teamMembers.find((m) => m.id === value)?.name || "Team member");
+  if (key === "dateAdded") return DATE_ADDED_PRESETS.find((p) => p.value === value)?.label || value;
+  if (key === "messaged") return value === "sent" ? "Message sent" : "Not sent";
+  if (key === "rating") return value === "__none" ? "Not rated" : `${value} star${value === "1" ? "" : "s"}`;
+  return csvFilterList(value).join(", ") || value;
+}
+
+function segmentSummary(filters) {
+  return Object.entries(filters || {})
+    .filter(([, value]) => value)
+    .map(([key, value]) => `${SEGMENT_FILTER_LABELS[key] || key}: ${segmentFilterValueLabel(key, value)}`)
+    .join(" · ");
+}
+
+// Contacts in a segment right now. Unknown while a search is narrowing the
+// list, or when the segment holds a search (the server runs searches).
+function segmentCount(segment) {
+  if (segment.filters?.search || state.contactSearchQuery) return null;
+  const filters = { ...EMPTY_CONTACT_FILTERS, ...segment.filters };
+  return state.contacts.filter((contact) => contactPassesFilters(contact, filters)).length;
+}
+
+function segmentExportHref(segment, format, collectionId) {
+  const params = new URLSearchParams({ segmentId: segment.id, csrf: state.csrfToken || "" });
+  if (collectionId) params.set("collectionId", collectionId);
+  // "Today" means since midnight here, as the list counts it.
+  const cutoff = segment.filters?.dateAdded ? addedPresetCutoff(segment.filters.dateAdded) : 0;
+  if (cutoff) params.set("addedSince", new Date(cutoff).toISOString());
+  return `/api/export.${format}?${params.toString()}`;
+}
+
+async function applySegment(segment) {
+  const { search = "", ...rest } = segment.filters || {};
+  state.contactFilters = { ...EMPTY_CONTACT_FILTERS, ...rest };
+  state.activeSegmentId = segment.id;
+  state.selectedContactIds = new Set();
+  if (search !== String(state.contactSearchQuery || "")) await runContactSearch(search);
+  else render();
+}
+
+async function clearSegment() {
+  state.contactFilters = { ...EMPTY_CONTACT_FILTERS };
+  state.activeSegmentId = "";
+  if (state.contactSearchQuery) await runContactSearch("");
+  else render();
+}
+
+// Create (no segment given) or rename a segment. The window stays open with
+// the reason when the name is refused, e.g. a name already in use.
+function showSegmentNameModal(segment = null) {
+  const filters = segment ? segment.filters : currentSegmentFilters();
+  const modal = {
+    title: segment ? "Rename segment" : "Save as segment",
+    tone: "info",
+    body: segment ? "" : "Save these filters under a name. Anyone on your workspace can pick it later to see, download or send the contacts that match at that moment.",
+    contentHtml: `
+      <label class="segment-name-field"><span>Segment name</span>
+        <input id="segmentNameInput" maxlength="60" placeholder="For example: A grade customers" value="${escapeAttr(segment?.name || "")}" />
+      </label>
+      <p class="muted segment-name-summary">${escapeHtml(segmentSummary(filters))}</p>`,
+    actions: [
+      { label: "Cancel", className: "secondary" },
+      {
+        label: segment ? "Save name" : "Save segment",
+        className: "primary",
+        onClick: async () => {
+          const name = String(document.getElementById("segmentNameInput")?.value || "").trim();
+          try {
+            const result = segment
+              ? await api(`/api/segments/${encodeURIComponent(segment.id)}`, { method: "PATCH", body: { name } })
+              : await api("/api/segments", { method: "POST", body: { name, filters } });
+            setSavedSegments(result.segments);
+            state.activeSegmentId = result.segment.id;
+            state.message = { text: segment ? `Segment renamed to "${result.segment.name}".` : `Segment "${result.segment.name}" saved.`, bad: false };
+          } catch (err) {
+            // A new object, so the window stays open showing why.
+            state.modal = { ...modal, detail: err.message || "The segment could not be saved." };
+            render();
+          }
+        }
+      }
+    ],
+    onRender: (node) => {
+      const input = node.querySelector("#segmentNameInput");
+      input?.focus();
+      input?.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") { event.preventDefault(); node.querySelector('[data-modal-action="1"]')?.click(); }
+      });
+    }
+  };
+  state.modal = modal;
+  render();
+}
+
+async function updateSegmentFilters(segment) {
+  try {
+    const result = await api(`/api/segments/${encodeURIComponent(segment.id)}`, { method: "PATCH", body: { filters: currentSegmentFilters() } });
+    setSavedSegments(result.segments);
+    state.activeSegmentId = result.segment.id;
+    setMessage(`Segment "${result.segment.name}" now uses these filters.`);
+  } catch (err) {
+    setMessage(err.message || "The segment could not be updated.", true);
+  }
+}
+
+function confirmDeleteSegment(segment) {
+  state.modal = {
+    title: `Delete the segment "${segment.name}"?`,
+    tone: "danger",
+    body: "Only the saved filters are removed. No contacts are deleted, and a Google Sheet made for this segment stays in your Google Drive.",
+    confirmText: "Delete segment",
+    onConfirm: async () => {
+      try {
+        const result = await api(`/api/segments/${encodeURIComponent(segment.id)}`, { method: "DELETE" });
+        setSavedSegments(result.segments);
+        if (state.activeSegmentId === segment.id) state.activeSegmentId = "";
+        setMessage(`Segment "${segment.name}" deleted.`);
+      } catch (err) {
+        setMessage(err.message || "The segment could not be deleted.", true);
+      }
+    }
+  };
+  render();
+}
+
+async function syncSegmentSheet(segment, button) {
+  if (!state.overview?.google?.sheetsConnected) {
+    window.location.href = "/api/google/connect?feature=sheets";
+    return;
+  }
+  if (button) { button.disabled = true; button.textContent = "Saving to Google Sheet…"; }
+  try {
+    const cutoff = segment.filters?.dateAdded ? addedPresetCutoff(segment.filters.dateAdded) : 0;
+    const result = await api(`/api/segments/${encodeURIComponent(segment.id)}/sheet`, { method: "POST", body: cutoff ? { addedSince: new Date(cutoff).toISOString() } : {} });
+    setSavedSegments(result.segments);
+    state.modal = {
+      title: result.created ? "Google Sheet created" : "Google Sheet updated",
+      tone: "info",
+      body: `${result.rows} contact${result.rows === 1 ? "" : "s"} from "${segment.name}" ${result.rows === 1 ? "is" : "are"} in the sheet "Card2Leads - ${segment.name}". Save it again any time to refresh it with whoever matches then.`,
+      actions: [
+        { label: "Done", className: "secondary" },
+        { label: "Open sheet", className: "primary", onClick: () => { if (result.url) window.open(result.url, "_blank", "noopener"); } }
+      ]
+    };
+    render();
+  } catch (err) {
+    setMessage(err.message || "The Google Sheet could not be saved.", true);
+  }
+}
+
+function segmentsBarHtml({ google, activeCollectionId }) {
+  const segments = savedSegments();
+  const current = currentSegmentFilters();
+  const hasFilters = Object.keys(current).length > 0;
+  const matching = hasFilters ? segments.find((s) => sameSegmentFilters(s.filters, current)) : null;
+  const chosen = segments.find((s) => s.id === state.activeSegmentId) || null;
+  const chips = segments.map((segment) => {
+    const count = segmentCount(segment);
+    return `<button type="button" class="segment-chip${matching?.id === segment.id ? " active" : ""}" data-segment-apply="${escapeAttr(segment.id)}" title="${escapeAttr(segmentSummary(segment.filters))}" aria-pressed="${matching?.id === segment.id}">${escapeHtml(segment.name)}${count == null ? "" : `<span class="segment-count">${count}</span>`}</button>`;
+  }).join("");
+  const hint = segments.length ? "" : `<span class="muted segments-hint">${hasFilters ? "Save this filtered list to use it again." : "Filter the list (for example Grade A or 5 stars), then save it as a segment."}</span>`;
+  const saveButton = hasFilters && !matching ? `<button type="button" class="segment-save" id="saveSegmentButton">+ Save as segment</button>` : "";
+  let actions = "";
+  if (matching) {
+    const sheetControl = !google.configured ? ""
+      : !google.sheetsConnected ? `<a class="segment-action" href="/api/google/connect?feature=sheets">Connect Google Sheets</a>`
+        : `<button type="button" class="segment-action" data-segment-sheet>${matching.spreadsheetId ? "Update Google Sheet" : "Save to Google Sheet"}</button>${matching.spreadsheetUrl ? `<a class="segment-action" href="${escapeAttr(matching.spreadsheetUrl)}" target="_blank" rel="noreferrer">Open sheet</a>` : ""}`;
+    actions = `
+      <div class="segment-actions">
+        <span class="segment-actions-title"><strong>${escapeHtml(matching.name)}</strong> <span class="muted">${escapeHtml(segmentSummary(matching.filters))}</span></span>
+        <span class="segment-actions-buttons">
+          <a class="segment-action" href="${segmentExportHref(matching, "xlsx", activeCollectionId)}">Download Excel</a>
+          <a class="segment-action" href="${segmentExportHref(matching, "csv", activeCollectionId)}">CSV</a>
+          ${sheetControl}
+          <button type="button" class="segment-action" data-segment-rename>Rename</button>
+          <button type="button" class="segment-action danger" data-segment-delete>Delete</button>
+        </span>
+      </div>`;
+  } else if (chosen && hasFilters) {
+    actions = `
+      <div class="segment-actions">
+        <span class="segment-actions-title muted">Filters changed from "${escapeHtml(chosen.name)}".</span>
+        <span class="segment-actions-buttons"><button type="button" class="segment-action" data-segment-update>Update "${escapeHtml(chosen.name)}" to these filters</button></span>
+      </div>`;
+  }
+  return `
+    <div class="segments-bar">
+      <div class="segments-row"><span class="segments-label">Saved segments</span>${chips}${hint}${saveButton}</div>
+      ${actions}
+    </div>`;
+}
+
+function wireSegmentsBar(node) {
+  const segments = savedSegments();
+  const current = currentSegmentFilters();
+  const matching = Object.keys(current).length ? segments.find((s) => sameSegmentFilters(s.filters, current)) : null;
+  node.querySelectorAll("[data-segment-apply]").forEach((button) => button.addEventListener("click", () => {
+    const segment = segments.find((s) => s.id === button.dataset.segmentApply);
+    if (!segment) return;
+    // Tapping the segment that is on turns it off.
+    if (matching?.id === segment.id) clearSegment();
+    else applySegment(segment);
+  }));
+  node.querySelector("#saveSegmentButton")?.addEventListener("click", () => showSegmentNameModal());
+  node.querySelector("[data-segment-update]")?.addEventListener("click", () => {
+    const chosen = segments.find((s) => s.id === state.activeSegmentId);
+    if (chosen) updateSegmentFilters(chosen);
   });
+  if (matching) {
+    node.querySelector("[data-segment-sheet]")?.addEventListener("click", (event) => syncSegmentSheet(matching, event.currentTarget));
+    node.querySelector("[data-segment-rename]")?.addEventListener("click", () => showSegmentNameModal(matching));
+    node.querySelector("[data-segment-delete]")?.addEventListener("click", () => confirmDeleteSegment(matching));
+  }
+}
+
+function contactsView() {
+  const filters = state.contactFilters || { ...EMPTY_CONTACT_FILTERS };
+  const visibleContacts = state.contacts.filter((contact) => contactPassesFilters(contact, filters));
   const exhibitionNames = [...new Set(state.contacts.map((contact) => contact.exhibitionName).filter(Boolean))].sort();
   const cityNames = [...new Set(state.contacts.map((contact) => contact.city).filter(Boolean))].sort();
   const stateNames = [...new Set(state.contacts.map((contact) => contact.state).filter(Boolean))].sort();
@@ -5298,6 +5560,7 @@ function contactsView() {
           <p>Upload your business cards and Card2Leads turns them into saved contacts here.</p>
           <button type="button" id="contactsEmptyUpload">Upload cards</button>
         </div>` : !state.contacts.length ? `
+        ${segmentsBarHtml({ google, activeCollectionId })}
         <div class="contacts-empty">
           <div class="contacts-empty-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -5309,6 +5572,7 @@ function contactsView() {
           <p>Try a different name, number, company, or team member — or clear the search to see all contacts.</p>
           <button type="button" id="contactsEmptyClearSearch">Clear search</button>
         </div>` : `
+        ${segmentsBarHtml({ google, activeCollectionId })}
         <div class="contacts-filters">
           <label class="filter-field">
             <span>Exhibition</span>
@@ -5618,9 +5882,11 @@ function contactsView() {
     render();
   }));
   node.querySelector("#clearContactFilters")?.addEventListener("click", () => {
-    state.contactFilters = { exhibition: "", assignee: "", city: "", state: "", messaged: "", industry: "", businessType: "", customerStatus: "", salutation: "", eventType: "", leadSource: "", country: "", businessSpecialisation: "", dateAdded: "", eventDate: "", rating: "", anp: "", zone: "", gstNumber: "", grade: "", authorized: "", prospect: "" };
+    state.contactFilters = { ...EMPTY_CONTACT_FILTERS };
+    state.activeSegmentId = "";
     render();
   });
+  wireSegmentsBar(node);
   tbody && tbody.querySelectorAll("[data-select-contact]").forEach((checkbox) => checkbox.addEventListener("change", () => {
     if (checkbox.checked) state.selectedContactIds.add(checkbox.dataset.selectContact);
     else state.selectedContactIds.delete(checkbox.dataset.selectContact);

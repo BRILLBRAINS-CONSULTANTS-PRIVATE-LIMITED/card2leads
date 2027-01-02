@@ -9028,6 +9028,8 @@ async function handleApi(req, res, pathname) {
         // The dropdown choices, so the web app and the Expo app stay in step
         // without shipping a release to change a list.
         contactChoices: contactChoicesFor(organisation),
+        // Saved segments, so both apps can list them without another request.
+        segments: workspaceSegments(organisation),
         maxCustomerRating: MAX_CUSTOMER_RATING,
         usage: await authoritativePlanUsage(organisation),
         stats: {
@@ -10160,6 +10162,109 @@ async function handleApi(req, res, pathname) {
       audit(db, user, "support.query_submitted", "organisation", user.organisationId, { delivered, contact });
       await saveDb(db);
       return send(res, 200, { ok: true, delivered });
+    }
+
+    // ---- Saved segments (see SEGMENT_FILTER_KEYS) ----
+    if (pathname === "/api/segments" || pathname.startsWith("/api/segments/")) {
+      const organisation = db.organisations.find((o) => o.id === user.organisationId);
+      if (!organisation) return error(res, 404, "Workspace not found.");
+      const segments = workspaceSegments(organisation);
+      const [, , , segmentId, action] = pathname.split("/");
+
+      if (req.method === "GET" && !segmentId) return send(res, 200, { segments });
+
+      if (req.method === "POST" && !segmentId) {
+        if (!rateLimit(req, res, "segment-write", 120, 60 * 60 * 1000)) return;
+        const body = await readJson(req);
+        const name = segmentName(body.name);
+        if (!name) return error(res, 400, "Give the segment a name, for example \"A grade customers\".");
+        const filters = sanitizeSegmentFilters(body.filters);
+        if (!Object.keys(filters).length) return error(res, 400, "Choose at least one filter before saving a segment.");
+        if (segments.length >= MAX_SEGMENTS) return error(res, 400, `A workspace can keep up to ${MAX_SEGMENTS} segments. Delete one you no longer use first.`);
+        if (segments.some((s) => s.name.toLowerCase() === name.toLowerCase())) return error(res, 409, `There is already a segment called "${name}".`);
+        const segment = { id: id("seg"), name, filters, createdById: user.id, createdByName: user.name || user.email || "", createdAt: now(), updatedAt: now() };
+        organisation.segments = [...segments, segment].sort((a, b) => a.name.localeCompare(b.name));
+        organisation.updatedAt = now();
+        audit(db, user, "segment.created", "segment", segment.id, { name, filters });
+        await saveDb(db);
+        return send(res, 201, { segment, segments: organisation.segments });
+      }
+
+      const segment = segments.find((s) => s.id === segmentId);
+      if (!segment) return error(res, 404, "That segment no longer exists. It may have been deleted on another device.");
+
+      if (req.method === "PATCH" && !action) {
+        if (!rateLimit(req, res, "segment-write", 120, 60 * 60 * 1000)) return;
+        const body = await readJson(req);
+        if (body.name !== undefined) {
+          const name = segmentName(body.name);
+          if (!name) return error(res, 400, "Give the segment a name.");
+          if (segments.some((s) => s.id !== segment.id && s.name.toLowerCase() === name.toLowerCase())) return error(res, 409, `There is already a segment called "${name}".`);
+          segment.name = name;
+        }
+        if (body.filters !== undefined) {
+          const filters = sanitizeSegmentFilters(body.filters);
+          if (!Object.keys(filters).length) return error(res, 400, "A segment needs at least one filter.");
+          segment.filters = filters;
+        }
+        segment.updatedAt = now();
+        organisation.segments = [...segments].sort((a, b) => a.name.localeCompare(b.name));
+        organisation.updatedAt = now();
+        audit(db, user, "segment.updated", "segment", segment.id, { name: segment.name, filters: segment.filters });
+        await saveDb(db);
+        return send(res, 200, { segment, segments: organisation.segments });
+      }
+
+      if (req.method === "DELETE" && !action) {
+        // Only the saved filters go. Contacts are untouched, and a Google Sheet
+        // made for the segment stays in the client's Drive (Card2Leads never
+        // deletes anything in Google).
+        organisation.segments = segments.filter((s) => s.id !== segment.id);
+        organisation.updatedAt = now();
+        audit(db, user, "segment.deleted", "segment", segment.id, { name: segment.name });
+        await saveDb(db);
+        return send(res, 200, { ok: true, segments: organisation.segments });
+      }
+
+      // Writes the segment's current contacts to its own Google Sheet, creating
+      // the sheet the first time. Each run replaces the rows, so the sheet
+      // always shows who is in the segment now.
+      if (req.method === "POST" && action === "sheet") {
+        if (!rateLimit(req, res, "segment-sheet", 30, 60 * 60 * 1000)) return;
+        if (!googleConfigured()) return error(res, 400, "Google is not set up on this server.");
+        if (!activeGoogleConnection(db, user)) return error(res, 400, "Connect Google Sheets first.");
+        const body = await readJson(req);
+        const selectionUrl = new URL(`/api/export.sheet?segmentId=${encodeURIComponent(segment.id)}${body.addedSince ? `&addedSince=${encodeURIComponent(String(body.addedSince))}` : ""}`, "http://segment.local");
+        const { contacts } = exportSelection(db, user, selectionUrl);
+        const accessToken = await googleAccessToken(db, user, GOOGLE_SHEETS_SCOPE);
+        const title = `Card2Leads - ${segment.name}`;
+        const startSheet = async () => {
+          const spreadsheet = await createGoogleSpreadsheet(accessToken, title);
+          segment.spreadsheetId = spreadsheet.spreadsheetId;
+          segment.worksheetId = spreadsheet.worksheetId;
+          segment.spreadsheetUrl = spreadsheet.spreadsheetUrl;
+        };
+        let created = false;
+        if (!segment.spreadsheetId) { await startSheet(); created = true; }
+        try {
+          await rewriteGoogleContacts(accessToken, { spreadsheetId: segment.spreadsheetId }, contacts);
+        } catch (sheetError) {
+          // The sheet was deleted in Drive or Google access was reconnected
+          // (drive.file only reaches files this app made): start a new one.
+          if (!sheetError?.googleAuthFailed && !/not found|Requested entity/i.test(String(sheetError?.message))) throw sheetError;
+          await startSheet();
+          created = true;
+          await rewriteGoogleContacts(accessToken, { spreadsheetId: segment.spreadsheetId }, contacts);
+        }
+        segment.sheetSyncedAt = now();
+        segment.sheetRows = contacts.length;
+        organisation.updatedAt = now();
+        audit(db, user, "segment.sheet_synced", "segment", segment.id, { rows: contacts.length, created });
+        await saveDb(db);
+        return send(res, 200, { segment, url: segment.spreadsheetUrl, rows: contacts.length, created, segments: organisation.segments });
+      }
+
+      return error(res, 405, "That action is not available for a segment.");
     }
 
     if (req.method === "POST" && pathname === "/api/team") {
@@ -11802,7 +11907,81 @@ function contactMatchesQuery(contact, query) {
   return toChoiceList(contact.businessType).some((value) => String(value || "").toLowerCase().includes(query));
 }
 
+// ---- Saved segments ----
+// A segment is a named set of the Contacts filters ("A grade", "5 star in
+// Mumbai"), saved on the workspace so anyone on it can apply it again, download
+// it, or keep a Google Sheet of it. It stores the filters, never a list of
+// contacts: a segment always means "whoever matches right now", so a contact
+// graded A tomorrow is in tomorrow's download. The keys are the ones both apps
+// already use for their on-screen filters, so applying a segment is simply
+// setting those filters.
+const SEGMENT_FILTER_KEYS = Object.freeze([
+  "exhibition", "assignee", "city", "state", "country", "dateAdded", "eventDate", "messaged",
+  "industry", "businessType", "businessSpecialisation", "customerStatus", "salutation",
+  "eventType", "leadSource", "rating", "anp", "zone", "gstNumber", "grade", "authorized",
+  "prospect", "search"
+]);
+const SEGMENT_DATE_PRESETS = { today: 1, "7d": 7, "30d": 30 };
+const MAX_SEGMENTS = 50;
+
+function sanitizeSegmentFilters(input) {
+  const source = input && typeof input === "object" ? input : {};
+  const filters = {};
+  for (const key of SEGMENT_FILTER_KEYS) {
+    const value = String(source[key] ?? "").trim().slice(0, 300);
+    if (!value) continue;
+    if (key === "dateAdded" && !SEGMENT_DATE_PRESETS[value]) continue;
+    if (key === "messaged" && value !== "sent" && value !== "not-sent") continue;
+    filters[key] = value;
+  }
+  return filters;
+}
+
+function workspaceSegments(organisation) {
+  return Array.isArray(organisation?.segments) ? organisation.segments : [];
+}
+
+function segmentName(value) {
+  return String(value || "").trim().replace(/\s+/g, " ").slice(0, 60);
+}
+
+// The download parameters a segment stands for, in the same form the apps send
+// for their on-screen filters. "Today" / "Last 7 days" are relative: the app
+// sends the instant its list counted from (addedSince), and without one the
+// server counts back whole days.
+function segmentExportParams(filters, { addedSince = "" } = {}) {
+  const params = new URLSearchParams({ all: "true" });
+  for (const [key, value] of Object.entries(filters || {})) {
+    if (!value) continue;
+    if (key === "assignee") params.set("assigneeId", value);
+    else if (key === "search") params.set("q", value);
+    else if (key === "dateAdded") {
+      const days = SEGMENT_DATE_PRESETS[value];
+      if (!days) continue;
+      const since = Date.parse(addedSince);
+      if (Number.isFinite(since)) params.set("addedSince", new Date(since).toISOString());
+      params.set("addedWithinDays", String(days));
+      params.set("addedLabel", value === "today" ? "Today" : `Last ${days} days`);
+    } else params.set(key, value);
+  }
+  return params;
+}
+
+function findSegment(db, user, segmentId) {
+  const organisation = db.organisations.find((o) => o.id === user.organisationId);
+  return workspaceSegments(organisation).find((s) => s.id === segmentId) || null;
+}
+
 function exportSelection(db, user, url) {
+  // A download for a saved segment carries only its id; the segment's own
+  // filters decide the rows, and the file is named after it.
+  const segment = url.searchParams.get("segmentId") ? findSegment(db, user, url.searchParams.get("segmentId")) : null;
+  if (segment) {
+    const resolved = segmentExportParams(segment.filters, { addedSince: url.searchParams.get("addedSince") || "" });
+    const collectionId = url.searchParams.get("collectionId");
+    if (collectionId) resolved.set("collectionId", collectionId);
+    url = new URL(`${url.pathname}?${resolved.toString()}`, "http://segment.local");
+  }
   const params = url.searchParams;
   const collectionId = params.get("collectionId");
   const selectedIds = selectedExportIds(url);
@@ -11944,6 +12123,8 @@ function exportSelection(db, user, url) {
   // One per-client setting, and it only changes the shape of the file: a
   // business's contacts share a row instead of taking one each. Off by default,
   // and nobody loses a contact either way.
+  // A segment's file is named after the segment, not its list of filters.
+  if (segment) nameParts.splice(0, nameParts.length, segment.name);
   const organisationForRules = db.organisations.find((o) => o.id === user.organisationId);
   if (organisationForRules?.exportOnePerBusiness) {
     contacts = keepOneContactPerBusiness(contacts);
@@ -11957,7 +12138,7 @@ function exportSelection(db, user, url) {
   const baseName = `${nameParts.map(slug).filter(Boolean).join("_")}_contacts_${stamp}`;
   // The repeating columns (further mobiles, WhatsApp, office numbers, people)
   // sized to the contacts in this download.
-  return { collection, contacts, baseName, exportAll, assigneeId, extraPeopleCount: maxExtraPeople(contacts), layout: exportLayoutFor(contacts) };
+  return { collection, contacts, baseName, exportAll, assigneeId, segment, extraPeopleCount: maxExtraPeople(contacts), layout: exportLayoutFor(contacts) };
 }
 
 function selectedExportIds(url) {
@@ -13667,6 +13848,8 @@ module.exports = {
   googleSheetRow,
   GOOGLE_SHEET_COLUMNS,
   contactPhoneBook,
+  sanitizeSegmentFilters,
+  segmentExportParams,
   findCollectionForUser,
   foldLedgerRows,
   googleContactDisplayName,
